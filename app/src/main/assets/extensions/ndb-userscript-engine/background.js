@@ -1,6 +1,7 @@
 "use strict";
 
 const NATIVE_APP = "ndbUserscripts";
+const EXEC_SCRIPT_TIMEOUT_MS = 2500;
 let nativePort = null;
 let lastVideoTabId = null;
 let lastVideoFrameId = 0;
@@ -9,6 +10,7 @@ let lastVideoFrameId = 0;
 let engineEnabled = true;
 let pageWorldRules = [];
 const frameNonces = new Map(); // "${tabId}:${frameId}" -> nonce
+const urlNonces = new Map();   // url -> nonce (fallback if tabId == -1 during early navigation)
 
 function randomNonce() {
   const bytes = new Uint8Array(12);
@@ -22,6 +24,14 @@ function randomNonce() {
     hex += bytes[i].toString(16).padStart(2, "0");
   }
   return hex;
+}
+
+function setBoundedMap(map, key, value, maxSize) {
+  map.set(key, value);
+  if (map.size > maxSize) {
+    const firstKey = map.keys().next().value;
+    if (firstKey !== undefined) map.delete(firstKey);
+  }
 }
 
 function globToRegex(glob) {
@@ -186,11 +196,10 @@ if (browser.webRequest && browser.webRequest.onHeadersReceived) {
       if (!matchesAnyPageWorldRule(details.url, isTopFrame)) return {};
 
       const nonce = randomNonce();
-      frameNonces.set(`${details.tabId}:${details.frameId}`, nonce);
-      if (frameNonces.size > 200) {
-        const firstKey = frameNonces.keys().next().value;
-        if (firstKey) frameNonces.delete(firstKey);
+      if (typeof details.tabId === "number" && details.tabId >= 0) {
+        setBoundedMap(frameNonces, `${details.tabId}:${details.frameId}`, nonce, 200);
       }
+      setBoundedMap(urlNonces, details.url, nonce, 200);
 
       let modified = false;
       const headers = details.responseHeaders.map((h) => {
@@ -237,14 +246,19 @@ function ensureNativePort() {
   return nativePort;
 }
 
-function mapRunAtForGecko(runAt) {
-  const stage = String(runAt || "document-idle").toLowerCase();
-  if (stage === "document-start" || stage === "document-body") return "document_start";
-  if (stage === "document-end") return "document_end";
-  return "document_idle";
+function wantsPageWorldForScript(scriptObj) {
+  const grants = (Array.isArray(scriptObj.grants) ? scriptObj.grants : [])
+    .map((g) => String(g).toLowerCase());
+  const isGrantNone = scriptObj.isGrantNone === true ||
+    grants.length === 0 ||
+    (grants.length === 1 && grants[0] === "none");
+  const injectInto = String(scriptObj.injectInto || "auto").toLowerCase();
+  if (injectInto === "content") return false;
+  if (injectInto === "page") return isGrantNone;
+  return isGrantNone;
 }
 
-function buildWrappedUserscriptCode(scriptObj, cspNonce) {
+function buildWrappedContentScriptCode(scriptObj, worldTag) {
   const requiresCode = Array.isArray(scriptObj.requires) && scriptObj.requires.length > 0
     ? scriptObj.requires.join("\n;\n") + "\n;\n"
     : "";
@@ -264,64 +278,53 @@ function buildWrappedUserscriptCode(scriptObj, cspNonce) {
     resourcesDataUri: scriptObj.resourcesDataUri || {}
   };
 
-  const grants = meta.grants.map((g) => String(g).toLowerCase());
-  const isGrantNone = scriptObj.isGrantNone === true ||
-    grants.length === 0 ||
-    (grants.length === 1 && grants[0] === "none");
-  const injectInto = String(scriptObj.injectInto || "auto").toLowerCase();
-  const wantsPageWorld = injectInto === "page"
-    ? isGrantNone
-    : (injectInto !== "content" && isGrantNone);
-  const waitForBody = String(meta.runAt).toLowerCase() === "document-body";
   const safeUrlTag = encodeURIComponent(meta.name || "script");
-
-  const execBody = wantsPageWorld
-    ? `
-      var pageRes = host.tryRunInPageWorld(meta, ${JSON.stringify(fullCode)}, ${JSON.stringify(cspNonce || "")});
-      if (pageRes && pageRes.executed) {
-        host.reportRun(meta.id, meta.name, "page", pageRes.error ? "error" : "running", pageRes.error || "");
-        return;
-      }
-      var gm = host.createSandbox(meta);
-      var unsafeWindow = window.wrappedJSObject || window;
-      var __cloneInto = typeof cloneInto === "function" ? cloneInto : function(o) { return o; };
-      var __exportFunction = typeof exportFunction === "function" ? exportFunction : function(f) { return f; };
-      try {
-        (function(unsafeWindow, GM, GM_info, GM_log, cloneInto, exportFunction) {
-${fullCode}
-        }).call(window, unsafeWindow, gm.GM, gm.GM_info, gm.GM_log, __cloneInto, __exportFunction);
-        host.reportRun(meta.id, meta.name, "content-fallback", "running", "");
-      } catch (err) {
-        host.reportRun(meta.id, meta.name, "content-fallback", "error", (err && (err.stack || err.message)) ? String(err.stack || err.message) : String(err));
-      }
-    `
-    : `
-      var gm = host.createSandbox(meta);
-      var unsafeWindow = window.wrappedJSObject || window;
-      var __cloneInto = typeof cloneInto === "function" ? cloneInto : function(o) { return o; };
-      var __exportFunction = typeof exportFunction === "function" ? exportFunction : function(f) { return f; };
-      try {
-        (function(unsafeWindow, GM, GM_info, GM_getValue, GM_setValue, GM_deleteValue, GM_listValues, GM_addValueChangeListener, GM_removeValueChangeListener, GM_addStyle, GM_xmlhttpRequest, GM_openInTab, GM_setClipboard, GM_notification, GM_registerMenuCommand, GM_unregisterMenuCommand, GM_getResourceText, GM_getResourceURL, GM_log, cloneInto, exportFunction) {
-${fullCode}
-        }).call(window, unsafeWindow, gm.GM, gm.GM_info, gm.GM_getValue, gm.GM_setValue, gm.GM_deleteValue, gm.GM_listValues, gm.GM_addValueChangeListener, gm.GM_removeValueChangeListener, gm.GM_addStyle, gm.GM_xmlhttpRequest, gm.GM_openInTab, gm.GM_setClipboard, gm.GM_notification, gm.GM_registerMenuCommand, gm.GM_unregisterMenuCommand, gm.GM_getResourceText, gm.GM_getResourceURL, gm.GM_log, __cloneInto, __exportFunction);
-        host.reportRun(meta.id, meta.name, "content", "running", "");
-      } catch (err) {
-        host.reportRun(meta.id, meta.name, "content", "error", (err && (err.stack || err.message)) ? String(err.stack || err.message) : String(err));
-      }
-    `;
-
-  const guardedRunner = waitForBody
-    ? `host.whenBodyReady(function() { ${execBody} });`
-    : execBody;
+  const resolvedWorld = String(worldTag || "content");
 
   return `(function() {
-  var host = window.__NDB_US_HOST__;
-  if (!host) return;
+  var host = (typeof globalThis !== "undefined" && globalThis.__NDB_US_HOST__) || window.__NDB_US_HOST__;
+  if (!host) {
+    return { ok: false, reason: "NO_HOST" };
+  }
   var meta = ${JSON.stringify(meta)};
-  if (!host.markScriptStarted(meta.id)) return;
-  ${guardedRunner}
+  if (!host.markScriptScheduled(meta.id)) {
+    return { ok: true, state: "ALREADY_SCHEDULED" };
+  }
+  host.scheduleRunAt(meta.runAt, function() {
+    if (!host.markScriptStarted(meta.id)) return;
+    var gm = host.createSandbox(meta);
+    var unsafeWindow = window.wrappedJSObject || window;
+    var __cloneInto = typeof cloneInto === "function" ? cloneInto : function(o) { return o; };
+    var __exportFunction = typeof exportFunction === "function" ? exportFunction : function(f) { return f; };
+    try {
+      (function(unsafeWindow, GM, GM_info, GM_getValue, GM_setValue, GM_deleteValue, GM_listValues, GM_addValueChangeListener, GM_removeValueChangeListener, GM_addStyle, GM_xmlhttpRequest, GM_openInTab, GM_setClipboard, GM_notification, GM_registerMenuCommand, GM_unregisterMenuCommand, GM_getResourceText, GM_getResourceURL, GM_log, cloneInto, exportFunction) {
+${fullCode}
+      }).call(window, unsafeWindow, gm.GM, gm.GM_info, gm.GM_getValue, gm.GM_setValue, gm.GM_deleteValue, gm.GM_listValues, gm.GM_addValueChangeListener, gm.GM_removeValueChangeListener, gm.GM_addStyle, gm.GM_xmlhttpRequest, gm.GM_openInTab, gm.GM_setClipboard, gm.GM_notification, gm.GM_registerMenuCommand, gm.GM_unregisterMenuCommand, gm.GM_getResourceText, gm.GM_getResourceURL, gm.GM_log, __cloneInto, __exportFunction);
+      host.reportRun(meta.id, meta.name, ${JSON.stringify(resolvedWorld)}, "running", "");
+    } catch (err) {
+      host.reportRun(meta.id, meta.name, ${JSON.stringify(resolvedWorld)}, "error", (err && (err.stack || err.message)) ? String(err.stack || err.message) : String(err));
+    }
+  });
+  return { ok: true, state: "SCHEDULED" };
 })();
 //# sourceURL=ndb-userscript://${safeUrlTag}.user.js`;
+}
+
+function reportScriptTrace(scriptObj, pageUrl, frameId, level, world, message) {
+  try {
+    browser.runtime
+      .sendNativeMessage(NATIVE_APP, {
+        action: "scriptTrace",
+        scriptId: scriptObj.id,
+        scriptName: scriptObj.name || "Userscript",
+        pageUrl: pageUrl || "",
+        frameId: typeof frameId === "number" ? frameId : 0,
+        level: String(level || "stage"),
+        world: String(world || "engine"),
+        message: String(message || "")
+      })
+      .catch(() => {});
+  } catch (_) {}
 }
 
 async function reportInjectionError(scriptObj, pageUrl, frameId, message) {
@@ -339,63 +342,267 @@ async function reportInjectionError(scriptObj, pageUrl, frameId, message) {
   } catch (_) {}
 }
 
-async function handleInjectFrameScripts(message, sender) {
-  let tabId = sender && sender.tab && typeof sender.tab.id === "number" ? sender.tab.id : null;
-  const frameId = sender && typeof sender.frameId === "number" ? sender.frameId : 0;
-  const url = String(message.url || (sender && sender.url) || "");
-  const isTopFrame = message.isTopFrame !== false;
-  const alreadyRun = new Set(Array.isArray(message.alreadyExecutedIds) ? message.alreadyExecutedIds : []);
+function executeScriptWithTimeout(tabId, execDetails, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve({ timedOut: true, results: null });
+    }, timeoutMs);
 
-  if (tabId === null) {
     try {
-      const activeTabs = await browser.tabs.query({ active: true });
-      if (activeTabs && activeTabs[0] && typeof activeTabs[0].id === "number") {
-        tabId = activeTabs[0].id;
-      }
-    } catch (_) {}
-  }
+      browser.tabs
+        .executeScript(tabId, execDetails)
+        .then((results) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve({ timedOut: false, results });
+        })
+        .catch((err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        });
+    } catch (syncErr) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(syncErr);
+    }
+  });
+}
 
-  const nativeRes = await browser.runtime
-    .sendNativeMessage(NATIVE_APP, {
-      action: "getMatchingScripts",
+async function resolveTabId(sender) {
+  if (sender && sender.tab && typeof sender.tab.id === "number" && sender.tab.id >= 0) {
+    return sender.tab.id;
+  }
+  try {
+    const activeTabs = await browser.tabs.query({ active: true });
+    if (activeTabs && activeTabs[0] && typeof activeTabs[0].id === "number") {
+      return activeTabs[0].id;
+    }
+  } catch (_) {}
+  return null;
+}
+
+async function injectSingleContentScript(scriptObj, tabId, frameId, url, worldTag) {
+  if (tabId === null) {
+    const reason = "Không xác định được tabId từ GeckoView";
+    reportScriptTrace(
+      scriptObj,
       url,
-      isTopFrame,
-      frameId
-    })
-    .catch((err) => ({ ok: false, error: err && err.message ? err.message : String(err) }));
-
-  if (!nativeRes || !nativeRes.ok || !Array.isArray(nativeRes.scripts) || nativeRes.scripts.length === 0) {
-    return { ok: true, count: 0 };
+      frameId,
+      "warn",
+      "engine",
+      `${reason} -> chuyển Content Sandbox Fallback`
+    );
+    return { injected: false, syntaxError: false, reason };
   }
 
-  if (tabId === null) {
-    for (const s of nativeRes.scripts) {
-      await reportInjectionError(s, url, frameId, "Không xác định được tabId để tiêm mã");
-    }
-    return { ok: false, error: "Missing tabId" };
+  if (!browser.tabs || typeof browser.tabs.executeScript !== "function") {
+    const reason = "API tabs.executeScript không khả dụng";
+    reportScriptTrace(
+      scriptObj,
+      url,
+      frameId,
+      "warn",
+      "engine",
+      `${reason} -> chuyển Content Sandbox Fallback`
+    );
+    return { injected: false, syntaxError: false, reason };
   }
 
-  const cspNonce = frameNonces.get(`${tabId}:${frameId}`) || "";
-  let injectedCount = 0;
+  reportScriptTrace(
+    scriptObj,
+    url,
+    frameId,
+    "stage",
+    "engine",
+    `Đang tiêm Content World qua tabs.executeScript (tabId=${tabId}, frameId=${frameId}, run-at=${scriptObj.runAt || "document-idle"})`
+  );
 
-  for (const scriptObj of nativeRes.scripts) {
-    if (alreadyRun.has(scriptObj.id)) continue;
-    const code = buildWrappedUserscriptCode(scriptObj, cspNonce);
-    const geckoRunAt = mapRunAtForGecko(scriptObj.runAt);
-    try {
-      await browser.tabs.executeScript(tabId, {
+  const code = buildWrappedContentScriptCode(scriptObj, worldTag);
+  const execDetails = {
+    runAt: "document_start",
+    code
+  };
+  // Omit frameId for top frame (0) to avoid GeckoView top-frame mismatch edge cases
+  if (typeof frameId === "number" && frameId > 0) {
+    execDetails.frameId = frameId;
+  }
+
+  try {
+    const outcome = await executeScriptWithTimeout(tabId, execDetails, EXEC_SCRIPT_TIMEOUT_MS);
+    if (outcome.timedOut) {
+      const reason = `tabs.executeScript quá thời gian chờ (${EXEC_SCRIPT_TIMEOUT_MS}ms)`;
+      reportScriptTrace(
+        scriptObj,
+        url,
         frameId,
-        runAt: geckoRunAt,
-        code
-      });
-      injectedCount++;
-    } catch (err) {
-      const errMsg = err && err.message ? err.message : String(err);
-      await reportInjectionError(scriptObj, url, frameId, `Lỗi tiêm/cú pháp: ${errMsg}`);
+        "warn",
+        "engine",
+        `${reason} -> chuyển Content Sandbox Fallback`
+      );
+      return { injected: false, syntaxError: false, reason };
     }
-  }
 
-  return { ok: true, count: injectedCount };
+    const firstResult = Array.isArray(outcome.results) ? outcome.results[0] : null;
+    if (firstResult && firstResult.ok === true) {
+      return { injected: true, syntaxError: false, state: firstResult.state || "SCHEDULED" };
+    }
+
+    const reason = firstResult && firstResult.reason
+      ? `Host trả về ${firstResult.reason}`
+      : "tabs.executeScript không trả về xác nhận từ host";
+    reportScriptTrace(
+      scriptObj,
+      url,
+      frameId,
+      "warn",
+      "engine",
+      `${reason} -> chuyển Content Sandbox Fallback`
+    );
+    return { injected: false, syntaxError: false, reason };
+  } catch (err) {
+    const errMsg = err && err.message ? err.message : String(err);
+    if (/SyntaxError/i.test(errMsg)) {
+      await reportInjectionError(scriptObj, url, frameId, `Lỗi cú pháp JavaScript: ${errMsg}`);
+      return { injected: false, syntaxError: true, reason: errMsg };
+    }
+    reportScriptTrace(
+      scriptObj,
+      url,
+      frameId,
+      "warn",
+      "engine",
+      `tabs.executeScript lỗi (${errMsg}) -> chuyển Content Sandbox Fallback`
+    );
+    return { injected: false, syntaxError: false, reason: errMsg };
+  }
+}
+
+async function handleInjectFrameScripts(message, sender) {
+  try {
+    const tabId = await resolveTabId(sender);
+    const frameId = sender && typeof sender.frameId === "number" ? sender.frameId : 0;
+    const url = String(message.url || (sender && sender.url) || "");
+    const isTopFrame = message.isTopFrame !== false;
+    const isFreshLoad = message.isFreshLoad === true;
+    const alreadyRun = new Set(Array.isArray(message.alreadyExecutedIds) ? message.alreadyExecutedIds : []);
+
+    const nativeRes = await browser.runtime
+      .sendNativeMessage(NATIVE_APP, {
+        action: "getMatchingScripts",
+        url,
+        isTopFrame,
+        isFreshLoad,
+        frameId
+      })
+      .catch((err) => ({ ok: false, error: err && err.message ? err.message : String(err) }));
+
+    if (!nativeRes || !nativeRes.ok || !Array.isArray(nativeRes.scripts) || nativeRes.scripts.length === 0) {
+      return {
+        ok: true,
+        count: 0,
+        cspNonce: "",
+        directPageScripts: [],
+        fallbackContentScripts: []
+      };
+    }
+
+    const cspNonce = (tabId !== null ? frameNonces.get(`${tabId}:${frameId}`) : "") ||
+      urlNonces.get(url) ||
+      "";
+
+    const directPageScripts = [];
+    const contentScriptsToInject = [];
+
+    for (const scriptObj of nativeRes.scripts) {
+      if (alreadyRun.has(scriptObj.id)) continue;
+      if (wantsPageWorldForScript(scriptObj)) {
+        reportScriptTrace(
+          scriptObj,
+          url,
+          frameId,
+          "stage",
+          "page",
+          `Tiêm trực tiếp Page World (run-at=${scriptObj.runAt || "document-idle"}, CSP nonce=${cspNonce ? "có" : "không"})`
+        );
+        directPageScripts.push(Object.assign({}, scriptObj, { cspNonce }));
+      } else {
+        contentScriptsToInject.push(scriptObj);
+      }
+    }
+
+    const fallbackContentScripts = [];
+    let injectedCount = directPageScripts.length;
+
+    // Inject Content-World scripts in parallel so one slow/stalled script never blocks others
+    if (contentScriptsToInject.length > 0) {
+      const outcomes = await Promise.all(
+        contentScriptsToInject.map(async (scriptObj) => {
+          const outcome = await injectSingleContentScript(scriptObj, tabId, frameId, url, "content");
+          return { scriptObj, outcome };
+        })
+      );
+
+      for (const item of outcomes) {
+        if (item.outcome.injected) {
+          injectedCount++;
+        } else if (!item.outcome.syntaxError) {
+          fallbackContentScripts.push(
+            Object.assign({}, item.scriptObj, {
+              fallbackReason: item.outcome.reason || "tabs.executeScript không khả dụng"
+            })
+          );
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      count: injectedCount,
+      cspNonce,
+      directPageScripts,
+      fallbackContentScripts
+    };
+  } catch (fatalErr) {
+    return {
+      ok: false,
+      error: fatalErr && fatalErr.message ? fatalErr.message : String(fatalErr),
+      directPageScripts: [],
+      fallbackContentScripts: []
+    };
+  }
+}
+
+async function handleInjectContentFallbackScript(message, sender) {
+  try {
+    const scriptObj = message.script;
+    if (!scriptObj || !scriptObj.id) {
+      return { ok: false, injected: false, reason: "Thiếu dữ liệu script" };
+    }
+    const tabId = await resolveTabId(sender);
+    const frameId = sender && typeof sender.frameId === "number" ? sender.frameId : 0;
+    const url = String(message.url || (sender && sender.url) || "");
+    const outcome = await injectSingleContentScript(scriptObj, tabId, frameId, url, "content-fallback");
+    return {
+      ok: outcome.injected,
+      injected: outcome.injected,
+      syntaxError: outcome.syntaxError,
+      reason: outcome.reason || ""
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      injected: false,
+      syntaxError: false,
+      reason: err && err.message ? err.message : String(err)
+    };
+  }
 }
 
 async function forwardMenuCommandToTab(msg) {
@@ -408,7 +615,9 @@ async function forwardMenuCommandToTab(msg) {
     }
     if (!targetTab || typeof targetTab.id !== "number") return;
 
-    const options = typeof msg.frameId === "number" ? { frameId: msg.frameId } : undefined;
+    const options = typeof msg.frameId === "number" && msg.frameId > 0
+      ? { frameId: msg.frameId }
+      : undefined;
     await browser.tabs.sendMessage(
       targetTab.id,
       {
@@ -460,6 +669,10 @@ browser.runtime.onMessage.addListener((message, sender) => {
 
   if (message.action === "injectFrameScripts") {
     return handleInjectFrameScripts(message, sender);
+  }
+
+  if (message.action === "injectContentFallbackScript") {
+    return handleInjectContentFallbackScript(message, sender);
   }
 
   const nativePayload = Object.assign({}, message);

@@ -34,12 +34,13 @@ object UserscriptLogDialog {
         engine: UserscriptEngine,
         onOpenEditor: (() -> Unit)? = null
     ) {
-        val status = engine.latestStatusByScriptId.value[scriptId]
+        val status = engine.getCurrentPageStatusForScript(scriptId)
         val logs = engine.getLogsForScript(scriptId)
 
         val primaryColor = ContextCompat.getColor(context, R.color.text_primary)
         val secondaryColor = ContextCompat.getColor(context, R.color.text_secondary)
         val okColor = ContextCompat.getColor(context, R.color.accent_shield_active)
+        val warnColor = ContextCompat.getColor(context, R.color.accent_warning)
         val errColor = ContextCompat.getColor(context, R.color.accent_danger)
         val accentColor = ContextCompat.getColor(context, R.color.accent_primary)
 
@@ -56,7 +57,8 @@ object UserscriptLogDialog {
         val statusColor = when (status?.status) {
             ScriptRunStatus.RUNNING -> okColor
             ScriptRunStatus.ERROR -> errColor
-            else -> secondaryColor
+            ScriptRunStatus.MATCHED -> accentColor
+            null -> secondaryColor
         }
         appendColored(sb, "Trạng thái: ", secondaryColor)
         appendColored(sb, "$statusLabel\n", statusColor)
@@ -75,17 +77,26 @@ object UserscriptLogDialog {
                 val ts = timeFormat.format(Date(entry.timestampMs))
                 val tag = when (entry.level) {
                     "error" -> "[LỖI]"
+                    "warn" -> "[FALLBACK]"
+                    "stage" -> "[TIÊM MÃ]"
                     "log" -> "[GM_log]"
                     else -> "[OK]"
                 }
                 val tagColor = when (entry.level) {
                     "error" -> errColor
+                    "warn" -> warnColor
+                    "stage" -> accentColor
                     "log" -> accentColor
                     else -> okColor
                 }
+                val msgColor = when (entry.level) {
+                    "error" -> errColor
+                    "warn" -> warnColor
+                    else -> primaryColor
+                }
                 appendColored(sb, "\n$ts ", secondaryColor)
                 appendColored(sb, "$tag ", tagColor)
-                appendColored(sb, "${entry.message}\n", if (entry.level == "error") errColor else primaryColor)
+                appendColored(sb, "${entry.message}\n", msgColor)
                 if (entry.pageUrl.isNotBlank()) {
                     appendColored(sb, "  ↳ ${entry.pageUrl}\n", secondaryColor)
                 }

@@ -80,7 +80,7 @@ class UserscriptEngine(
         const val BUILTIN_EXTENSION_URI = "resource://android/assets/extensions/ndb-userscript-engine/"
         const val NATIVE_APP_NAME = "ndbUserscripts"
         private const val MAX_XHR_RESPONSE_BYTES = 10 * 1024 * 1024 // 10 MB
-        private const val MAX_LOGS_PER_SCRIPT = 50
+        private const val MAX_LOGS_PER_SCRIPT = 60
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -249,6 +249,11 @@ class UserscriptEngine(
         }
     }
 
+    fun getCurrentPageStatusForScript(scriptId: Long): ActivePageScript? {
+        return _activePageScripts.value.firstOrNull { it.scriptId == scriptId }
+            ?: _latestStatusByScriptId.value[scriptId]
+    }
+
     fun getLogsForScript(scriptId: Long): List<ScriptLogEntry> {
         val deque = logsByScriptId[scriptId] ?: return emptyList()
         return synchronized(deque) { deque.toList().reversed() }
@@ -303,6 +308,7 @@ class UserscriptEngine(
         return when (action) {
             "getMatchingScripts" -> handleGetMatchingScripts(payload)
             "scriptRunReport" -> handleScriptRunReport(payload)
+            "scriptTrace" -> handleScriptTrace(payload)
             "scriptLog" -> handleScriptLog(payload)
             "gmSetValue" -> handleGmSetValue(payload)
             "gmDeleteValue" -> handleGmDeleteValue(payload)
@@ -319,6 +325,7 @@ class UserscriptEngine(
     private suspend fun handleGetMatchingScripts(payload: JSONObject): JSONObject {
         val url = payload.optString("url")
         val isTopFrame = payload.optBoolean("isTopFrame", true)
+        val isFreshLoad = payload.optBoolean("isFreshLoad", false)
 
         if (!userscriptsEnabled || url.isBlank()) {
             if (isTopFrame && url.isNotBlank()) {
@@ -335,9 +342,13 @@ class UserscriptEngine(
         val bundles = repository.findMatchingBundles(url, isTopFrame)
 
         if (isTopFrame) {
-            val existingById = scriptsByUrl[url]?.let { list ->
-                synchronized(list) { list.associateBy { it.scriptId } }
-            }.orEmpty()
+            val existingById = if (isFreshLoad) {
+                emptyMap()
+            } else {
+                scriptsByUrl[url]?.let { list ->
+                    synchronized(list) { list.associateBy { it.scriptId } }
+                }.orEmpty()
+            }
             val nextList = bundles.map { bundle ->
                 val s = bundle.script
                 existingById[s.id] ?: ActivePageScript(
@@ -348,14 +359,48 @@ class UserscriptEngine(
                 )
             }.toMutableList()
             scriptsByUrl[url] = nextList
-            if (existingById.isEmpty()) {
+            if (isFreshLoad || existingById.isEmpty()) {
                 commandsByUrl.remove(url)
             }
             if (url == currentActiveUrl || currentActiveUrl.isBlank()) {
                 _activePageScripts.value = nextList.toList()
-                if (existingById.isEmpty()) {
+                if (isFreshLoad || existingById.isEmpty()) {
                     _menuCommands.value = emptyList()
                 }
+            }
+
+            if (bundles.isNotEmpty()) {
+                val statusMap = _latestStatusByScriptId.value.toMutableMap()
+                for (bundle in bundles) {
+                    val s = bundle.script
+                    val isNewlyMatched = isFreshLoad || existingById[s.id] == null
+                    if (isNewlyMatched || !statusMap.containsKey(s.id)) {
+                        statusMap[s.id] = ActivePageScript(
+                            scriptId = s.id,
+                            name = s.name,
+                            version = s.version,
+                            status = ScriptRunStatus.MATCHED
+                        )
+                    }
+                    if (isNewlyMatched) {
+                        val grantsList = UserscriptParser.jsonToList(s.grantsJson)
+                        val isGrantNone = grantsList.isEmpty() ||
+                            (grantsList.size == 1 && grantsList[0].equals("none", ignoreCase = true))
+                        val injectInto = UserscriptParser.parseInjectInto(s.sourceCode)
+                        val targetMode = if (injectInto != "content" && isGrantNone) "Page World" else "Content World"
+                        appendLog(
+                            scriptId = s.id,
+                            entry = ScriptLogEntry(
+                                timestampMs = System.currentTimeMillis(),
+                                level = "stage",
+                                world = "engine",
+                                pageUrl = url,
+                                message = "Đã khớp @match (run-at: ${s.runAt}, đích: $targetMode)"
+                            )
+                        )
+                    }
+                }
+                _latestStatusByScriptId.value = statusMap
             }
         }
 
@@ -439,6 +484,10 @@ class UserscriptEngine(
             }
             if (pageUrl == currentActiveUrl || currentActiveUrl.isBlank()) {
                 _activePageScripts.value = synchronized(list) { list.toList() }
+            } else if (_activePageScripts.value.any { it.scriptId == scriptId }) {
+                _activePageScripts.value = _activePageScripts.value.map { existing ->
+                    if (existing.scriptId == scriptId) updatedEntry else existing
+                }
             }
         }
 
@@ -461,6 +510,27 @@ class UserscriptEngine(
                 message = logMsg
             )
         )
+        return JSONObject().put("ok", true)
+    }
+
+    private fun handleScriptTrace(payload: JSONObject): JSONObject {
+        val scriptId = payload.optLong("scriptId", -1L)
+        val pageUrl = payload.optString("pageUrl")
+        val level = payload.optString("level", "stage")
+        val world = payload.optString("world", "engine")
+        val message = payload.optString("message")
+        if (scriptId > 0L && message.isNotBlank()) {
+            appendLog(
+                scriptId = scriptId,
+                entry = ScriptLogEntry(
+                    timestampMs = System.currentTimeMillis(),
+                    level = level,
+                    world = world,
+                    pageUrl = pageUrl,
+                    message = message
+                )
+            )
+        }
         return JSONObject().put("ok", true)
     }
 
@@ -495,8 +565,9 @@ class UserscriptEngine(
     }
 
     fun formatWorldLabel(world: String): String = when (world.lowercase()) {
-        "page" -> "Page World"
+        "page", "direct-page" -> "Page World"
         "content-fallback" -> "Content Fallback"
+        "sandbox-fallback" -> "Content Sandbox"
         "content" -> "Content World"
         "engine" -> "Engine"
         else -> world.ifBlank { "Content World" }

@@ -867,6 +867,9 @@ class MainActivity : AppCompatActivity(),
                 app.tabManager.updateTabMetadata(tabId) {
                     it.copy(isLoading = true, progress = 10)
                 }
+                if (url.isNotBlank()) {
+                    app.userscriptEngine.clearPageStateForUrl(url)
+                }
                 if (tabId == attachedTabId) {
                     runOnUiThread {
                         app.videoAssistantBridge.clearActiveVideo()
