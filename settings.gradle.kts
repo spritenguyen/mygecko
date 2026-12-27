@@ -23,6 +23,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "GeckoLite"
+rootProject.name = "NDB Browser"
 
 include(":app")

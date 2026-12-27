@@ -26,7 +26,7 @@ APP_GRADLE_PATH = Path("app/build.gradle.kts")
 
 
 def fetch_stable_versions(url: str) -> set[str]:
-    req = urllib.request.Request(url, headers={"User-Agent": "GeckoLite-CI/1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "NDB-Browser-CI/1.0"})
     with urllib.request.urlopen(req, timeout=30) as resp:
         xml_bytes = resp.read()
 

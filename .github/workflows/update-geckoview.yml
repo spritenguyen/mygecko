@@ -38,9 +38,22 @@ jobs:
         if: steps.geckoview.outputs.updated == 'true'
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Decode debug keystore for verification build
+      - name: Prepare debug keystore for verification build
         if: steps.geckoview.outputs.updated == 'true'
-        run: base64 --decode debug.keystore.base64 > debug.keystore
+        run: |
+          if [ -f debug.keystore.base64 ]; then
+            base64 --decode debug.keystore.base64 > debug.keystore
+          elif [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
 
       - name: Verify project compiles with new GeckoView version
         if: steps.geckoview.outputs.updated == 'true'
@@ -75,4 +88,4 @@ jobs:
             1. Bấm **Merge pull request** để đưa bản vá lên nhánh `main` (GitHub sẽ tự build APK mới trong mục **Actions → Artifacts**).
             2. Để phát hành lên **GitHub Releases** cho **Obtainium** tự cập nhật trên điện thoại:
                - Tạo tag `v${{ steps.geckoview.outputs.new_version_name }}`, **hoặc**
-               - Vào **Actions → Build & Release GeckoLite APK → Run workflow** và tích chọn **Create GitHub Release**.
+               - Vào **Actions → Build & Release NDB Browser APK → Run workflow** và tích chọn **Publish APK to GitHub Releases**.

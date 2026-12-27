@@ -1,5 +1,5 @@
 {
-  "name": "GeckoLite",
+  "name": "NDB Browser",
   "description": "Trình duyệt Android siêu nhẹ, bảo mật cao dùng Mozilla GeckoView và uBlock Origin với giao diện Material 3 AMOLED 120Hz.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]

@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">GeckoLite</string>
+    <string name="app_name">NDB Browser</string>
     <string name="title_bookmarks_history">Dấu trang &amp; Lịch sử</string>
-    <string name="title_settings">Cài đặt GeckoLite</string>
+    <string name="title_settings">Cài đặt NDB Browser</string>
 
     <!-- Address bar & Navigation -->
     <string name="hint_url_or_search">Tìm kiếm hoặc nhập địa chỉ web</string>

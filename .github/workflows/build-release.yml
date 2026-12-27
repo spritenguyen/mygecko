@@ -1,4 +1,4 @@
-name: Build & Release GeckoLite APK
+name: Build & Release NDB Browser APK
 
 on:
   push:
@@ -74,10 +74,22 @@ jobs:
         run: |
           echo "$KEYSTORE_BASE64" | base64 --decode > "${{ github.workspace }}/my-upload-key.jks"
 
-      - name: Decode Debug Keystore (when Release Secrets are not configured or on PR)
+      - name: Prepare Debug Keystore (decode if present, otherwise generate with keytool)
         if: steps.signing_check.outputs.can_sign_release != 'true'
         run: |
-          base64 --decode "${{ github.workspace }}/debug.keystore.base64" > "${{ github.workspace }}/debug.keystore"
+          if [ -f "${{ github.workspace }}/debug.keystore.base64" ]; then
+            base64 --decode "${{ github.workspace }}/debug.keystore.base64" > "${{ github.workspace }}/debug.keystore"
+          elif [ ! -f "${{ github.workspace }}/debug.keystore" ]; then
+            keytool -genkeypair -v \
+              -keystore "${{ github.workspace }}/debug.keystore" \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
 
       - name: Build Signed Release APK
         id: build_release
@@ -96,7 +108,7 @@ jobs:
             ABI_TAG="arm64-v8a"
           fi
           APK_SRC=$(find app/build/outputs/apk/release -name "*.apk" | head -n1)
-          APK_NAME="GeckoLite-v${{ steps.app_meta.outputs.version_name }}-${ABI_TAG}-release.apk"
+          APK_NAME="NDB-Browser-v${{ steps.app_meta.outputs.version_name }}-${ABI_TAG}-release.apk"
           cp "$APK_SRC" "dist-apk/${APK_NAME}"
           echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
           echo "build_variant=release-${ABI_TAG}" >> "$GITHUB_OUTPUT"
@@ -108,7 +120,7 @@ jobs:
           mkdir -p dist-apk
           ./gradlew assembleDebug --no-daemon
           APK_SRC=$(find app/build/outputs/apk/debug -name "*.apk" | head -n1)
-          APK_NAME="GeckoLite-v${{ steps.app_meta.outputs.version_name }}-universal-debug.apk"
+          APK_NAME="NDB-Browser-v${{ steps.app_meta.outputs.version_name }}-universal-debug.apk"
           cp "$APK_SRC" "dist-apk/${APK_NAME}"
           echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
           echo "build_variant=debug-universal" >> "$GITHUB_OUTPUT"
@@ -120,7 +132,7 @@ jobs:
       - name: Upload APK as downloadable GitHub Actions Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: GeckoLite-${{ steps.build_release.outputs.build_variant || steps.build_debug.outputs.build_variant }}-v${{ steps.app_meta.outputs.version_name }}
+          name: NDB-Browser-${{ steps.build_release.outputs.build_variant || steps.build_debug.outputs.build_variant }}-v${{ steps.app_meta.outputs.version_name }}
           path: dist-apk/*.apk
           retention-days: 14
 

@@ -1,6 +1,6 @@
-# GeckoLite — Trình duyệt Android GeckoView + uBlock Origin
+# NDB Browser — Trình duyệt Android GeckoView + uBlock Origin
 
-**GeckoLite** là trình duyệt Android mã nguồn mở siêu nhẹ, không telemetry, dùng nhân **Mozilla GeckoView**, tích hợp sẵn **uBlock Origin** (tự cập nhật từ Mozilla AMO) và giao diện **Material 3 AMOLED 120Hz** thanh công cụ đáy tối ưu thao tác một tay.
+**NDB Browser** là trình duyệt Android mã nguồn mở siêu nhẹ, không telemetry, dùng nhân **Mozilla GeckoView**, tích hợp sẵn **uBlock Origin** (tự cập nhật từ Mozilla AMO) và giao diện **Material 3 AMOLED 120Hz** thanh công cụ đáy tối ưu thao tác một tay.
 
 ## Tính năng chính
 - **Nhân Mozilla GeckoView hiện đại:** Dùng bản Universal khi Debug (chạy mượt trên cả emulator `x86_64` lẫn máy thật) và mặc định xuất bản `arm64-v8a` khi Release (~55–65MB cho máy Samsung Galaxy).
@@ -17,9 +17,9 @@
 
 Dự án đi kèm sẵn 2 GitHub Actions workflow chạy hoàn toàn miễn phí trên GitHub (không cần cài thêm ứng dụng bên thứ ba):
 
-1. **`Build & Release GeckoLite APK` (`.github/workflows/build-release.yml`):**
+1. **`Build & Release NDB Browser APK` (`.github/workflows/build-release.yml`):**
    - Tự động build APK mỗi khi **push lên `main`**, **mở Pull Request**, **tạo tag `v*`**, hoặc **bấm chạy tay (`Run workflow`)**.
-   - Luôn đính kèm file `.apk` trong mục **Actions → Chọn lượt chạy → Artifacts** để tải về cài trực tiếp (chưa cần cấu hình Release Secrets vẫn tự build APK Debug cài được ngay).
+   - Luôn đính kèm file `.apk` trong mục **Actions → Chọn lượt chạy → Artifacts** để tải về cài trực tiếp (khi chưa nạp Release Secrets, runner tự tạo `debug.keystore` bằng `keytool` để build APK Debug cài được ngay).
    - Khi tạo tag `v*` hoặc bấm chạy tay tích chọn **Publish APK to GitHub Releases**, APK được tự động đăng lên **GitHub Releases**.
 2. **`Auto-Update GeckoView` (`.github/workflows/update-geckoview.yml`):**
    - Tự động chạy **hằng ngày lúc 02:00 UTC (09:00 giờ VN)** (hoặc bấm chạy tay bất cứ lúc nào).
@@ -46,11 +46,11 @@ Vào **Repository → Settings → Secrets and variables → Actions** và thêm
 - `KEYSTORE_PASSWORD`: Mật khẩu keystore
 - `KEY_PASSWORD`: Mật khẩu key alias `upload`
 
-*(Nếu chưa nạp 3 Secrets này, GitHub Actions vẫn tự giải mã `debug.keystore.base64` để build APK Debug cài đặt bình thường).*
+*(Nếu chưa nạp 3 Secrets này, GitHub Actions sẽ tự tạo `debug.keystore` tạm bằng `keytool` để build APK Debug cài đặt bình thường).*
 
 ### Bước 3: Tự động cập nhật trên Samsung bằng Obtainium
 1. Khi GitHub mở PR nâng cấp GeckoView mới (đã có tích xanh biên dịch thành công), bấm **Merge pull request**.
-2. Vào **Actions → Build & Release GeckoLite APK → Run workflow**, tích chọn **Publish APK to GitHub Releases** (hoặc đẩy tag `git tag v1.0.1 && git push origin v1.0.1`).
+2. Vào **Actions → Build & Release NDB Browser APK → Run workflow**, tích chọn **Publish APK to GitHub Releases** (hoặc đẩy tag `git tag v1.0.1 && git push origin v1.0.1`).
 3. Cài **Obtainium** (GitHub/F-Droid) trên máy Samsung, dán link repo GitHub của dự án → Obtainium sẽ tự báo cập nhật và cài đè giữ nguyên toàn bộ dấu trang, cài đặt và bộ lọc uBlock Origin.
 
 ### Bật bộ lọc tiếng Việt trong uBlock Origin
