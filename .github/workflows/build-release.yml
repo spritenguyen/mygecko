@@ -17,7 +17,7 @@ on:
         default: false
         type: boolean
       create_release:
-        description: "Publish APK to GitHub Releases (for Obtainium auto-updates)"
+        description: "Publish signed Release APK to GitHub Releases (for Obtainium auto-updates)"
         required: false
         default: true
         type: boolean
@@ -30,7 +30,50 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.ref != 'refs/heads/main' }}
 
 jobs:
-  build:
+  pr-verify:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Make gradlew executable
+        run: chmod +x gradlew
+
+      - name: Prepare temporary debug keystore for PR compilation check
+        run: |
+          if [ -f "${{ github.workspace }}/debug.keystore.base64" ]; then
+            tr -d '[:space:]' < "${{ github.workspace }}/debug.keystore.base64" | base64 --decode > "${{ github.workspace }}/debug.keystore"
+          elif [ ! -f "${{ github.workspace }}/debug.keystore" ]; then
+            keytool -genkeypair -v \
+              -keystore "${{ github.workspace }}/debug.keystore" \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Verify Debug APK compiles cleanly
+        run: ./gradlew assembleDebug --no-daemon
+
+      - name: Clean up temporary debug keystore
+        if: always()
+        run: rm -f "${{ github.workspace }}/debug.keystore"
+
+  build-release:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -69,46 +112,56 @@ jobs:
           echo "geckoview_version=${GECKO_VER:-unknown}" >> "$GITHUB_OUTPUT"
           echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
 
-      - name: Check release signing secrets availability
-        id: signing_check
+      - name: Fail-fast guard — Verify Release Signing Secrets are configured
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          if [ "${{ github.event_name }}" != "pull_request" ] && [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
-            echo "can_sign_release=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "can_sign_release=false" >> "$GITHUB_OUTPUT"
+          MISSING=""
+          [ -z "$KEYSTORE_BASE64" ] && MISSING="${MISSING} KEYSTORE_BASE64"
+          [ -z "$KEYSTORE_PASSWORD" ] && MISSING="${MISSING} KEYSTORE_PASSWORD"
+          [ -z "$KEY_PASSWORD" ] && MISSING="${MISSING} KEY_PASSWORD"
+          if [ -n "$MISSING" ]; then
+            echo "::error::Thiếu GitHub Secrets ký Release APK:${MISSING}"
+            echo "Để Obtainium cập nhật mượt mà không bị lỗi Signing certificate mismatch, hãy cấu hình đủ 3 Secrets trong GitHub Repo Settings -> Secrets and variables -> Actions:"
+            echo "  1. KEYSTORE_BASE64   (nội dung Base64 của my-upload-key.jks với alias 'upload')"
+            echo "  2. KEYSTORE_PASSWORD (mật khẩu keystore)"
+            echo "  3. KEY_PASSWORD      (mật khẩu khóa alias 'upload')"
+            exit 1
           fi
 
-      - name: Decode Release Keystore
-        if: steps.signing_check.outputs.can_sign_release == 'true'
+      - name: Decode & Validate Release Keystore (alias 'upload')
+        id: keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
         run: |
-          echo "$KEYSTORE_BASE64" | base64 --decode > "${{ github.workspace }}/my-upload-key.jks"
+          KEYSTORE_FILE="${{ github.workspace }}/my-upload-key.jks"
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE_FILE"
 
-      - name: Prepare Debug Keystore (decode if present, otherwise generate with keytool)
-        if: steps.signing_check.outputs.can_sign_release != 'true'
-        run: |
-          if [ -f "${{ github.workspace }}/debug.keystore.base64" ]; then
-            base64 --decode "${{ github.workspace }}/debug.keystore.base64" > "${{ github.workspace }}/debug.keystore"
-          elif [ ! -f "${{ github.workspace }}/debug.keystore" ]; then
-            keytool -genkeypair -v \
-              -keystore "${{ github.workspace }}/debug.keystore" \
-              -storepass android \
-              -alias androiddebugkey \
-              -keypass android \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=Android Debug,O=Android,C=US"
+          if [ ! -s "$KEYSTORE_FILE" ]; then
+            echo "::error::Giải mã KEYSTORE_BASE64 thất bại (tệp rỗng). Hãy kiểm tra lại chuỗi Base64 trong GitHub Secrets."
+            exit 1
           fi
 
-      - name: Build Signed Release APK
-        id: build_release
-        if: steps.signing_check.outputs.can_sign_release == 'true'
+          CERT_INFO=$(keytool -list -v -keystore "$KEYSTORE_FILE" -storepass "$STORE_PASSWORD" -alias upload 2>&1) || {
+            echo "::error::Không thể mở keystore với alias 'upload' và KEYSTORE_PASSWORD. Hãy kiểm tra mật khẩu hoặc đảm bảo alias khóa là 'upload'."
+            echo "$CERT_INFO"
+            exit 1
+          }
+
+          SHA256=$(echo "$CERT_INFO" | grep -m1 'SHA256:' | sed -E 's/.*SHA256:\s*([0-9A-Fa-f:]+).*/\1/' | tr '[:lower:]' '[:upper:]')
+          if [ -z "$SHA256" ]; then
+            echo "::error::Không đọc được mã chứng chỉ SHA-256 từ keystore."
+            exit 1
+          fi
+
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+          echo "Verified release keystore alias 'upload' (SHA-256: ${SHA256})"
+
+      - name: Build Signed Release APK (arm64-v8a default)
+        id: build_apk
         env:
           KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
           STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -123,53 +176,61 @@ jobs:
             ABI_TAG="arm64-v8a"
           fi
           APK_SRC=$(find app/build/outputs/apk/release -name "*.apk" | head -n1)
+          if [ -z "$APK_SRC" ] || [ ! -f "$APK_SRC" ]; then
+            echo "::error::Không tìm thấy tệp APK Release sau khi biên dịch."
+            exit 1
+          fi
           APK_NAME="NDB-Browser-${{ steps.app_meta.outputs.tag_name }}-${ABI_TAG}-release.apk"
           cp "$APK_SRC" "dist-apk/${APK_NAME}"
           echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "apk_path=dist-apk/${APK_NAME}" >> "$GITHUB_OUTPUT"
           echo "build_variant=release-${ABI_TAG}" >> "$GITHUB_OUTPUT"
 
-      - name: Build Signed Debug APK (Fallback / PR verification)
-        id: build_debug
-        if: steps.signing_check.outputs.can_sign_release != 'true'
+      - name: Verify APK signing certificate matches Release Keystore
         run: |
-          mkdir -p dist-apk
-          ./gradlew assembleDebug -PbuildVersionCode=${{ steps.app_meta.outputs.build_version_code }} --no-daemon
-          APK_SRC=$(find app/build/outputs/apk/debug -name "*.apk" | head -n1)
-          APK_NAME="NDB-Browser-${{ steps.app_meta.outputs.tag_name }}-universal-debug.apk"
-          cp "$APK_SRC" "dist-apk/${APK_NAME}"
-          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
-          echo "build_variant=debug-universal" >> "$GITHUB_OUTPUT"
+          APK_PATH="${{ steps.build_apk.outputs.apk_path }}"
+          EXPECTED_SHA256="${{ steps.keystore.outputs.sha256 }}"
+          APKSIGNER=$(find "${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}/build-tools" -name "apksigner" 2>/dev/null | sort -V | tail -n1)
 
-      - name: Clean up decoded keystores
+          if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
+            VERIFY_OUT=$("$APKSIGNER" verify --print-certs "$APK_PATH")
+            echo "$VERIFY_OUT"
+            RAW_HEX=$(echo "$VERIFY_OUT" | grep -m1 'SHA-256 digest:' | awk '{print $NF}' | tr '[:lower:]' '[:upper:]')
+            ACTUAL_SHA256=$(echo "$RAW_HEX" | sed 's/../&:/g;s/:$//')
+          else
+            ACTUAL_SHA256=$(keytool -printcert -jarfile "$APK_PATH" | grep -m1 'SHA256:' | sed -E 's/.*SHA256:\s*([0-9A-Fa-f:]+).*/\1/' | tr '[:lower:]' '[:upper:]')
+          fi
+
+          if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "::error::Chữ ký APK (${ACTUAL_SHA256}) không khớp với Release Keystore (${EXPECTED_SHA256})!"
+            exit 1
+          fi
+          echo "APK signature verified successfully: ${ACTUAL_SHA256}"
+
+      - name: Clean up decoded keystore
         if: always()
         run: rm -f "${{ github.workspace }}/my-upload-key.jks" "${{ github.workspace }}/debug.keystore"
 
       - name: Upload APK as downloadable GitHub Actions Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NDB-Browser-${{ steps.build_release.outputs.build_variant || steps.build_debug.outputs.build_variant }}-${{ steps.app_meta.outputs.tag_name }}
+          name: NDB-Browser-${{ steps.build_apk.outputs.build_variant }}-${{ steps.app_meta.outputs.tag_name }}
           path: dist-apk/*.apk
           retention-days: 14
 
       - name: Prepare Release Notes
-        id: release_notes
-        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || inputs.create_release == true)
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || inputs.create_release == true
         run: |
           cat <<EOF > release_body.md
           ### NDB Browser ${{ steps.app_meta.outputs.tag_name }}
           - **GeckoView:** \`${{ steps.app_meta.outputs.geckoview_version }}\`
           - **Version Code:** \`${{ steps.app_meta.outputs.build_version_code }}\`
-          - **Bản dựng:** \`${{ steps.build_release.outputs.build_variant || steps.build_debug.outputs.build_variant }}\`
+          - **Bản dựng / Variant:** \`${{ steps.build_apk.outputs.build_variant }}\`
+          - **SHA-256 Signing Certificate:** \`${{ steps.keystore.outputs.sha256 }}\`
           EOF
-          if [ "${{ steps.signing_check.outputs.can_sign_release }}" != "true" ]; then
-            cat <<'EOF' >> release_body.md
 
-          > **Lưu ý / Note:** Bản dựng thử nghiệm ký bằng khóa Debug (`debug-universal`).
-          EOF
-          fi
-
-      - name: Publish APK to GitHub Releases
-        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || inputs.create_release == true)
+      - name: Publish Signed Release APK to GitHub Releases
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || inputs.create_release == true
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.app_meta.outputs.tag_name }}
