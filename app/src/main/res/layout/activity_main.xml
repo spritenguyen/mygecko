@@ -6,12 +6,22 @@
     android:layout_height="match_parent"
     android:background="@color/bg_canvas">
 
-    <!-- Full-bleed GeckoView: NEVER resized on scroll to guarantee 120Hz jank-free scrolling -->
+    <!-- Full-bleed GeckoView: safe-area top/side margins updated discretely only on inset or auto-hide state flip -->
     <org.mozilla.geckoview.GeckoView
         android:id="@+id/geckoView"
         android:layout_width="0dp"
         android:layout_height="0dp"
         app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="parent" />
+
+    <!-- Top Status Bar & Camera Cutout Safe-Area Scrim (prevents Samsung overlap; slides out when auto-hide active) -->
+    <View
+        android:id="@+id/statusBarScrim"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        android:background="@color/bg_bottom_bar"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent" />
@@ -431,5 +441,34 @@
             app:tint="@color/icon_tint" />
 
     </androidx.constraintlayout.widget.ConstraintLayout>
+
+    <!-- Floating Samsung-style Video Assistant Quick Launch Pill -->
+    <com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton
+        android:id="@+id/btnVideoAssistantFab"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginEnd="16dp"
+        android:layout_marginBottom="14dp"
+        android:contentDescription="@string/video_assistant_fab"
+        android:text="@string/video_assistant_fab"
+        android:textColor="@color/accent_on_primary"
+        android:visibility="gone"
+        app:backgroundTint="@color/accent_primary"
+        app:elevation="8dp"
+        app:icon="@drawable/ic_fullscreen"
+        app:iconTint="@color/accent_on_primary"
+        app:layout_constraintBottom_toTopOf="@id/bottomBarContainer"
+        app:layout_constraintEnd_toEndOf="parent" />
+
+    <!-- Fullscreen Native Video Player HUD Overlay -->
+    <include
+        android:id="@+id/videoPlayerHud"
+        layout="@layout/view_video_player_hud"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="parent" />
 
 </androidx.constraintlayout.widget.ConstraintLayout>

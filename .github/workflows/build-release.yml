@@ -162,9 +162,9 @@ jobs:
           - **Bản dựng:** \`${{ steps.build_release.outputs.build_variant || steps.build_debug.outputs.build_variant }}\`
           EOF
           if [ "${{ steps.signing_check.outputs.can_sign_release }}" != "true" ]; then
-            cat <<EOF >> release_body.md
+            cat <<'EOF' >> release_body.md
 
-          > **Lưu ý cài đè trên Obtainium:** Bản dựng này dùng khóa Debug tạo tạm vì chưa cấu hình 3 GitHub Secrets (\`KEYSTORE_BASE64\`, \`KEYSTORE_PASSWORD\`, \`KEY_PASSWORD\`). Để Obtainium cập nhật đè giữ nguyên dữ liệu cho các bản sau, hãy nạp keystore cố định theo hướng dẫn trong README.
+          > **Lưu ý / Note:** Bản dựng thử nghiệm ký bằng khóa Debug (`debug-universal`).
           EOF
           fi
 

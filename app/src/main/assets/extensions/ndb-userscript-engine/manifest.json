@@ -1,0 +1,37 @@
+{
+  "manifest_version": 2,
+  "name": "NDB Native Userscript Engine",
+  "version": "1.0.0",
+  "description": "100% in-house Tampermonkey/Violentmonkey compatible userscript runtime for NDB Browser.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "userscripts@ndb.browser"
+    }
+  },
+  "permissions": [
+    "nativeMessaging",
+    "geckoViewAddons",
+    "tabs",
+    "<all_urls>"
+  ],
+  "content_security_policy": "script-src 'self' 'unsafe-eval'; object-src 'self'",
+  "background": {
+    "scripts": [
+      "background.js"
+    ]
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "content_bridge.js",
+        "video_bridge.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ]
+}

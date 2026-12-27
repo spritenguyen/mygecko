@@ -22,6 +22,7 @@
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode|density"
             android:exported="true"
             android:launchMode="singleTask"
+            android:supportsPictureInPicture="true"
             android:theme="@style/Theme.GeckoLite"
             android:windowSoftInputMode="adjustResize">
 
@@ -53,6 +54,21 @@
             android:label="@string/title_settings"
             android:parentActivityName=".MainActivity"
             android:theme="@style/Theme.GeckoLite" />
+
+        <activity
+            android:name=".ui.UserscriptsActivity"
+            android:exported="false"
+            android:label="@string/title_userscripts"
+            android:parentActivityName=".MainActivity"
+            android:theme="@style/Theme.GeckoLite" />
+
+        <activity
+            android:name=".ui.UserscriptEditorActivity"
+            android:exported="false"
+            android:label="@string/title_userscript_editor_new"
+            android:parentActivityName=".ui.UserscriptsActivity"
+            android:theme="@style/Theme.GeckoLite"
+            android:windowSoftInputMode="adjustResize" />
 
         <provider
             android:name="androidx.core.content.FileProvider"

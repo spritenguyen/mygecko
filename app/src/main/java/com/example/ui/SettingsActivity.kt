@@ -35,7 +35,9 @@ class SettingsActivity : AppCompatActivity() {
         setContentView(binding.root)
 
         ViewCompat.setOnApplyWindowInsetsListener(binding.settingsRoot) { v, insets ->
-            val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val sys = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
             v.setPadding(sys.left, sys.top, sys.right, sys.bottom)
             insets
         }
@@ -120,6 +122,20 @@ class SettingsActivity : AppCompatActivity() {
             lifecycleScope.launch { settingsRepo.setDynamicToolbar(isChecked) }
         }
 
+        binding.switchAutoHideStatusBar.setOnCheckedChangeListener { _, isChecked ->
+            if (isUpdatingUi) return@setOnCheckedChangeListener
+            lifecycleScope.launch { settingsRepo.setAutoHideStatusBar(isChecked) }
+        }
+
+        binding.switchVideoAssistant.setOnCheckedChangeListener { _, isChecked ->
+            if (isUpdatingUi) return@setOnCheckedChangeListener
+            lifecycleScope.launch { settingsRepo.setVideoAssistantEnabled(isChecked) }
+        }
+
+        binding.rowManageUserscripts.setOnClickListener {
+            startActivity(Intent(this, UserscriptsActivity::class.java))
+        }
+
         binding.btnUblockUpdate.setOnClickListener {
             app.extensionManager.updateUBlockOrigin { _, msg ->
                 runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() }
@@ -167,6 +183,16 @@ class SettingsActivity : AppCompatActivity() {
                         binding.btnUblockDashboard.isEnabled = status is UBlockStatus.Installed
                     }
                 }
+                launch {
+                    app.userscriptEngine.repository.allScripts.collect { scripts ->
+                        val enabledCount = scripts.count { it.enabled }
+                        binding.tvUserscriptsSummary.text = if (scripts.isEmpty()) {
+                            getString(R.string.settings_manage_userscripts_desc)
+                        } else {
+                            "Đã cài ${scripts.size} script ($enabledCount đang bật) — 100% Native Engine"
+                        }
+                    }
+                }
             }
         }
     }
@@ -181,6 +207,8 @@ class SettingsActivity : AppCompatActivity() {
         )
         binding.switchSaveHistory.isChecked = settings.saveHistory
         binding.switchDynamicToolbar.isChecked = settings.dynamicToolbar
+        binding.switchAutoHideStatusBar.isChecked = settings.autoHideStatusBar
+        binding.switchVideoAssistant.isChecked = settings.videoAssistantEnabled
         binding.tvThemeModeValue.text = when (settings.themeMode) {
             ThemeMode.SYSTEM -> getString(R.string.settings_theme_system)
             ThemeMode.DARK_AMOLED -> getString(R.string.settings_theme_dark)

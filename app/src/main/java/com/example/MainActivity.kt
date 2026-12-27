@@ -1,14 +1,27 @@
 package com.example
 
+import android.app.PendingIntent
+import android.app.PictureInPictureParams
+import android.app.RemoteAction
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.drawable.Icon
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.text.Editable
 import android.text.TextWatcher
+import android.util.Rational
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
@@ -40,9 +53,18 @@ import com.example.ui.ExtensionPopupDialog
 import com.example.ui.MainMenuSheet
 import com.example.ui.SettingsActivity
 import com.example.ui.TabSwitcherSheet
+import com.example.ui.UserscriptInstallDialog
+import com.example.ui.UserscriptsActivity
+import com.example.userscript.ScriptInstallResult
+import com.example.userscript.UserscriptMenuCommand
+import com.example.userscript.UserscriptParser
+import com.example.video.VideoPlaybackState
+import com.example.video.VideoPlayerHudController
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.mozilla.geckoview.AllowOrDeny
 import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoSession
@@ -72,13 +94,42 @@ class MainActivity : AppCompatActivity(),
     private var attachedTabId: String? = null
     private var uBlockBannerDismissed = false
 
-    // 120Hz GPU Dynamic Toolbar state
+    // 120Hz GPU Dynamic Toolbar & Safe-Area Status Bar state
     private var toolbarHeightPx = 0
     private var currentToolbarOffsetPx = 0f
     private var lastScrollY = 0
     private var isImeVisible = false
     private var isFullscreen = false
+    private var isCssFallbackFullscreen = false
     private var orientationBeforeFullscreen = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+
+    // Native Video Player (Samsung Video Assistant style) & PiP state
+    private lateinit var videoPlayerHudController: VideoPlayerHudController
+    private var lastFabVideoId: String? = null
+    private val fabShrinkHandler = Handler(Looper.getMainLooper())
+    private val shrinkVideoFabRunnable = Runnable {
+        if (binding.btnVideoAssistantFab.visibility == View.VISIBLE) {
+            binding.btnVideoAssistantFab.shrink()
+        }
+    }
+
+    private val pipActionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                ACTION_PIP_REWIND -> app.videoAssistantBridge.sendSeekBy(-10.0)
+                ACTION_PIP_PLAY_PAUSE -> app.videoAssistantBridge.sendTogglePlay()
+                ACTION_PIP_FORWARD -> app.videoAssistantBridge.sendSeekBy(10.0)
+            }
+        }
+    }
+
+    // Samsung / Cutout safe-area insets & optional auto-hide status bar state
+    private var topSafeInsetPx = 0
+    private var leftSafeInsetPx = 0
+    private var rightSafeInsetPx = 0
+    private var isStatusBarAutoHidden = false
+    private var statusBarScrollAccum = 0
+    private val bypassedUserscriptUrls = mutableSetOf<String>()
 
     // Pending SAF file upload callback
     private var pendingFileCallback: ((List<Uri>) -> Unit)? = null
@@ -127,6 +178,14 @@ class MainActivity : AppCompatActivity(),
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+        syncSystemBarAppearance()
+        setupVideoAssistant()
         setupWindowInsets()
         setupProgressBarPivot()
         setupBottomBarListeners()
@@ -141,10 +200,11 @@ class MainActivity : AppCompatActivity(),
 
         observeAppFlows()
 
-        // Defer non-critical background work (uBlock check + lazy background tab restore)
+        // Defer non-critical background work (uBlock + Native Userscript Engine + lazy background tab restore)
         // until AFTER the first frame draws for instantaneous Cold Start.
         window.decorView.post {
             app.extensionManager.initializeAsync()
+            app.userscriptEngine.initializeAsync()
             app.tabManager.restoreSavedTabsLazily { restoredActiveTab ->
                 attachTabToGeckoView(restoredActiveTab)
             }
@@ -164,40 +224,104 @@ class MainActivity : AppCompatActivity(),
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         applyCanvasCoverColor()
+        syncSystemBarAppearance()
+        ViewCompat.requestApplyInsets(binding.rootContainer)
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (currentSettings.videoAssistantEnabled &&
+            isFullscreen &&
+            !isInPictureInPictureMode &&
+            app.videoAssistantBridge.state.value.isPlaying
+        ) {
+            enterVideoPipMode()
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        videoPlayerHudController.setPipMode(isInPictureInPictureMode)
+        if (isInPictureInPictureMode) {
+            hideVideoAssistantFab()
+            binding.bottomBarContainer.visibility = View.GONE
+            binding.statusBarScrim.visibility = View.GONE
+            binding.uBlockBanner.visibility = View.GONE
+            binding.findInPageBar.visibility = View.GONE
+        } else {
+            if (!isFullscreen) {
+                binding.bottomBarContainer.visibility = View.VISIBLE
+            }
+            applyGeckoViewportInsets()
+            updateVideoAssistantFab(app.videoAssistantBridge.state.value)
+        }
     }
 
     override fun onDestroy() {
+        fabShrinkHandler.removeCallbacks(shrinkVideoFabRunnable)
+        runCatching { unregisterReceiver(pipActionReceiver) }
+        if (::videoPlayerHudController.isInitialized) {
+            videoPlayerHudController.hide(restoreWebControls = false)
+        }
         binding.geckoView.releaseSession()
         super.onDestroy()
     }
 
-    // --- Window Insets & 120Hz Dynamic Toolbar ---
+    // --- Window Insets, Samsung Camera Cutout Safe Area & 120Hz Dynamic Chrome ---
+
+    private fun syncSystemBarAppearance() {
+        val isNight = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.isAppearanceLightStatusBars = !isNight
+        controller.isAppearanceLightNavigationBars = !isNight
+    }
 
     private fun setupWindowInsets() {
         ViewCompat.setOnApplyWindowInsetsListener(binding.rootContainer) { _, insets ->
-            val sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val stableSysBars = insets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.systemBars())
+            val visibleSysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
             val imeInsets = insets.getInsets(WindowInsetsCompat.Type.ime())
             isImeVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
 
-            // Top inset for Find-in-Page bar
-            binding.findInPageBar.translationY = sysBars.top.toFloat()
+            // True safe-area insets: prevents overlap with status bar & Samsung camera cutout in all modes
+            topSafeInsetPx = maxOf(stableSysBars.top, cutout.top)
+            leftSafeInsetPx = maxOf(visibleSysBars.left, cutout.left)
+            rightSafeInsetPx = maxOf(visibleSysBars.right, cutout.right)
 
-            // Bottom inset for Bottom Bar (respects both gesture nav bar and IME keyboard)
-            val bottomPadding = maxOf(sysBars.bottom, imeInsets.bottom)
+            // Update top status bar scrim height only when changed
+            val scrimLp = binding.statusBarScrim.layoutParams
+            if (scrimLp.height != topSafeInsetPx) {
+                scrimLp.height = topSafeInsetPx
+                binding.statusBarScrim.layoutParams = scrimLp
+            }
+
+            // Top inset for Find-in-Page bar
+            binding.findInPageBar.translationY = topSafeInsetPx.toFloat()
+
+            // Bottom inset for Bottom Bar (respects both gesture nav bar, landscape cutout, and IME keyboard)
+            val bottomPadding = maxOf(visibleSysBars.bottom, imeInsets.bottom)
             binding.bottomBarContainer.setPadding(
-                sysBars.left,
+                leftSafeInsetPx,
                 0,
-                sysBars.right,
+                rightSafeInsetPx,
                 bottomPadding
             )
 
             if (isImeVisible) {
                 resetToolbarVisible(animate = false)
+                setStatusBarAutoHidden(false, animate = false)
             }
+
+            applyGeckoViewportInsets()
             insets
         }
 
-        binding.bottomBarContainer.addOnLayoutChangeListener { v, _, top, _, bottom, _, oldTop, _, oldBottom ->
+        binding.bottomBarContainer.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
             val newHeight = bottom - top
             val oldHeight = oldBottom - oldTop
             if (newHeight > 0 && newHeight != oldHeight) {
@@ -208,6 +332,101 @@ class MainActivity : AppCompatActivity(),
                 }
             }
         }
+    }
+
+    /**
+     * Keeps GeckoView strictly below the status bar and camera cutout by default (zero overlap on Samsung).
+     * Only expands to top edge when Fullscreen video OR discrete Auto-Hide Status Bar state is active.
+     */
+    private fun applyGeckoViewportInsets() {
+        val fullBleed = isFullscreen || isInPictureInPictureMode
+        val desiredTop = when {
+            fullBleed -> 0
+            currentSettings.autoHideStatusBar && isStatusBarAutoHidden -> 0
+            else -> topSafeInsetPx
+        }
+        val desiredLeft = if (fullBleed) 0 else leftSafeInsetPx
+        val desiredRight = if (fullBleed) 0 else rightSafeInsetPx
+
+        val lp = binding.geckoView.layoutParams as? ViewGroup.MarginLayoutParams
+        if (lp != null &&
+            (lp.topMargin != desiredTop || lp.leftMargin != desiredLeft || lp.rightMargin != desiredRight)
+        ) {
+            lp.topMargin = desiredTop
+            lp.leftMargin = desiredLeft
+            lp.rightMargin = desiredRight
+            binding.geckoView.layoutParams = lp
+        }
+
+        if (fullBleed || topSafeInsetPx <= 0) {
+            binding.statusBarScrim.visibility = View.GONE
+        } else {
+            binding.statusBarScrim.visibility = View.VISIBLE
+            if (!currentSettings.autoHideStatusBar || !isStatusBarAutoHidden) {
+                binding.statusBarScrim.animate().cancel()
+                binding.statusBarScrim.translationY = 0f
+            }
+        }
+    }
+
+    private fun applyStatusBarScrollDelta(deltaY: Int, scrollY: Int) {
+        if (!currentSettings.autoHideStatusBar || isFullscreen || isImeVisible || topSafeInsetPx <= 0) {
+            return
+        }
+        if (scrollY <= 12) {
+            statusBarScrollAccum = 0
+            setStatusBarAutoHidden(false, animate = true)
+            return
+        }
+        val density = resources.displayMetrics.density
+        val hideThreshold = maxOf((topSafeInsetPx * 1.6f).roundToInt(), (56 * density).roundToInt())
+        val showThreshold = (36 * density).roundToInt()
+
+        if (deltaY > 0) {
+            statusBarScrollAccum = if (statusBarScrollAccum < 0) deltaY else statusBarScrollAccum + deltaY
+            if (!isStatusBarAutoHidden && statusBarScrollAccum >= hideThreshold && scrollY > topSafeInsetPx) {
+                statusBarScrollAccum = 0
+                setStatusBarAutoHidden(true, animate = true)
+            }
+        } else if (deltaY < 0) {
+            statusBarScrollAccum = if (statusBarScrollAccum > 0) deltaY else statusBarScrollAccum + deltaY
+            if (isStatusBarAutoHidden && statusBarScrollAccum <= -showThreshold) {
+                statusBarScrollAccum = 0
+                setStatusBarAutoHidden(false, animate = true)
+            }
+        }
+    }
+
+    private fun setStatusBarAutoHidden(hidden: Boolean, animate: Boolean = true) {
+        if (isFullscreen) return
+        val targetHidden = hidden && currentSettings.autoHideStatusBar && topSafeInsetPx > 0
+        if (isStatusBarAutoHidden == targetHidden && !targetHidden) {
+            applyGeckoViewportInsets()
+            return
+        }
+        if (isStatusBarAutoHidden == targetHidden) return
+        isStatusBarAutoHidden = targetHidden
+
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (targetHidden) {
+            controller.hide(WindowInsetsCompat.Type.statusBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.statusBars())
+        }
+
+        val targetScrimY = if (targetHidden) -topSafeInsetPx.toFloat() else 0f
+        if (animate) {
+            binding.statusBarScrim.animate()
+                .translationY(targetScrimY)
+                .setDuration(160L)
+                .start()
+        } else {
+            binding.statusBarScrim.animate().cancel()
+            binding.statusBarScrim.translationY = targetScrimY
+        }
+        applyGeckoViewportInsets()
     }
 
     private fun setupProgressBarPivot() {
@@ -225,6 +444,7 @@ class MainActivity : AppCompatActivity(),
         if (nextOffset != currentToolbarOffsetPx) {
             currentToolbarOffsetPx = nextOffset
             binding.bottomBarContainer.translationY = currentToolbarOffsetPx
+            binding.btnVideoAssistantFab.translationY = currentToolbarOffsetPx
             syncVerticalClipping()
         }
     }
@@ -236,8 +456,13 @@ class MainActivity : AppCompatActivity(),
                 .translationY(0f)
                 .setDuration(150L)
                 .start()
+            binding.btnVideoAssistantFab.animate()
+                .translationY(0f)
+                .setDuration(150L)
+                .start()
         } else {
             binding.bottomBarContainer.translationY = 0f
+            binding.btnVideoAssistantFab.translationY = 0f
         }
         syncVerticalClipping()
     }
@@ -273,6 +498,7 @@ class MainActivity : AppCompatActivity(),
         binding.etUrlBar.setOnFocusChangeListener { _, hasFocus ->
             val tab = app.tabManager.getActiveTab() ?: return@setOnFocusChangeListener
             if (hasFocus) {
+                setStatusBarAutoHidden(false, animate = true)
                 val raw = tab.url.takeUnless { it == "about:blank" }.orEmpty()
                 binding.etUrlBar.setText(raw)
                 binding.etUrlBar.selectAll()
@@ -354,6 +580,10 @@ class MainActivity : AppCompatActivity(),
                 ).show(supportFragmentManager, MainMenuSheet.TAG)
             }
         }
+
+        binding.btnVideoAssistantFab.setOnClickListener {
+            app.videoAssistantBridge.sendEnterFullscreen()
+        }
     }
 
     private fun setupFindInPageListeners() {
@@ -416,8 +646,11 @@ class MainActivity : AppCompatActivity(),
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 when {
+                    videoPlayerHudController.isScreenLocked -> {
+                        binding.videoPlayerHud.btnUnlockScreen.visibility = View.VISIBLE
+                    }
                     isFullscreen -> {
-                        app.tabManager.getActiveTab()?.session?.exitFullScreen()
+                        exitActiveVideoFullscreen()
                     }
                     binding.findInPageBar.visibility == View.VISIBLE -> {
                         closeFindInPage()
@@ -472,6 +705,41 @@ class MainActivity : AppCompatActivity(),
             runOnUiThread { attachTabToGeckoView(newTab) }
             app.tabManager.ensureLiveSession(newTab, loadIfFresh = false)
         }
+
+        app.userscriptEngine.onOpenTab = { url, active ->
+            runOnUiThread {
+                val parentPrivate = app.tabManager.getActiveTab()?.isPrivate == true
+                val newTab = app.tabManager.createTab(
+                    url = url,
+                    isPrivate = parentPrivate,
+                    select = active
+                )
+                if (active) {
+                    attachTabToGeckoView(newTab)
+                } else {
+                    app.tabManager.ensureLiveSession(newTab, loadIfFresh = true)
+                }
+            }
+        }
+
+        app.userscriptEngine.onShowNotification = { title, text ->
+            runOnUiThread {
+                val msg = if (text.isNotBlank()) "$title: $text" else title
+                Snackbar.make(binding.rootContainer, msg, Snackbar.LENGTH_LONG)
+                    .setAnchorView(binding.bottomBarContainer)
+                    .show()
+            }
+        }
+
+        app.videoAssistantBridge.onCssFallbackFullscreenChanged = { enterCssFs ->
+            runOnUiThread {
+                if (enterCssFs && !isFullscreen) {
+                    handleFullscreen(true, isCssFallback = true)
+                } else if (!enterCssFs && isFullscreen && isCssFallbackFullscreen) {
+                    handleFullscreen(false, isCssFallback = true)
+                }
+            }
+        }
     }
 
     private fun bindDelegates(tabId: String, session: GeckoSession) {
@@ -506,6 +774,9 @@ class MainActivity : AppCompatActivity(),
                 app.tabManager.updateTabMetadata(tabId) { tab ->
                     tab.copy(url = safeUrl)
                 }
+                if (tabId == attachedTabId) {
+                    app.userscriptEngine.onActiveTabUrlChanged(safeUrl)
+                }
 
                 val currentTab = app.tabManager.getTabById(tabId)
                 if (currentTab != null && !currentTab.isPrivate && currentSettings.saveHistory) {
@@ -528,6 +799,10 @@ class MainActivity : AppCompatActivity(),
                 request: GeckoSession.NavigationDelegate.LoadRequest
             ): GeckoResult<AllowOrDeny> {
                 val uri = request.uri
+                if (UserscriptParser.isUserScriptUrl(uri) && !bypassedUserscriptUrls.remove(uri)) {
+                    runOnUiThread { interceptAndPromptUserscriptUrl(uri, session) }
+                    return GeckoResult.fromValue(AllowOrDeny.DENY)
+                }
                 if (UrlSecurityHelper.isInternalAllowedUrl(uri)) {
                     return GeckoResult.fromValue(AllowOrDeny.ALLOW)
                 }
@@ -568,8 +843,14 @@ class MainActivity : AppCompatActivity(),
                 }
                 if (tabId == attachedTabId) {
                     runOnUiThread {
+                        app.videoAssistantBridge.clearActiveVideo()
+                        if (isFullscreen && isCssFallbackFullscreen) {
+                            handleFullscreen(false, isCssFallback = true)
+                        }
                         lastScrollY = 0
+                        statusBarScrollAccum = 0
                         resetToolbarVisible(animate = true)
+                        setStatusBarAutoHidden(false, animate = true)
                         animateProgress(10, isLoading = true)
                     }
                 }
@@ -623,6 +904,12 @@ class MainActivity : AppCompatActivity(),
 
             override fun onExternalResponse(session: GeckoSession, response: WebResponse) {
                 val meta = DownloadHelper.extractMetadata(response)
+                if (UserscriptParser.isUserScriptUrl(response.uri) ||
+                    meta.fileName.endsWith(".user.js", ignoreCase = true)
+                ) {
+                    runOnUiThread { handleUserscriptExternalResponse(response, meta) }
+                    return
+                }
                 runOnUiThread { confirmAndStartDownload(response, meta) }
             }
 
@@ -637,15 +924,21 @@ class MainActivity : AppCompatActivity(),
 
         session.scrollDelegate = object : GeckoSession.ScrollDelegate {
             override fun onScrollChanged(session: GeckoSession, scrollX: Int, scrollY: Int) {
-                if (tabId != attachedTabId || !currentSettings.dynamicToolbar) return
+                if (tabId != attachedTabId) return
                 val deltaY = scrollY - lastScrollY
                 lastScrollY = scrollY
                 if (kotlin.math.abs(deltaY) < 4) return
-                applyToolbarScrollDelta(deltaY)
+                if (currentSettings.dynamicToolbar) {
+                    applyToolbarScrollDelta(deltaY)
+                }
+                if (currentSettings.autoHideStatusBar) {
+                    applyStatusBarScrollDelta(deltaY, scrollY)
+                }
             }
         }
 
         app.extensionManager.attachToSession(session)
+        app.userscriptEngine.attachToSession(session)
     }
 
     private fun recoverCrashedTab(tabId: String) {
@@ -666,14 +959,22 @@ class MainActivity : AppCompatActivity(),
     private fun attachTabToGeckoView(tab: BrowserTab) {
         val session = app.tabManager.ensureLiveSession(tab, loadIfFresh = true)
         app.extensionManager.attachToSession(session)
+        app.userscriptEngine.attachToSession(session)
 
         if (binding.geckoView.session !== session) {
             applyCanvasCoverColor()
             binding.geckoView.setSession(session)
         }
         attachedTabId = tab.id
+        app.videoAssistantBridge.clearActiveVideo()
+        if (isFullscreen && isCssFallbackFullscreen) {
+            handleFullscreen(false, isCssFallback = true)
+        }
         lastScrollY = 0
+        statusBarScrollAccum = 0
         resetToolbarVisible(animate = false)
+        setStatusBarAutoHidden(false, animate = false)
+        app.userscriptEngine.onActiveTabUrlChanged(tab.url)
         updateFlagSecure(isPrivate = tab.isPrivate)
         renderActiveTabChrome(tab)
     }
@@ -700,10 +1001,21 @@ class MainActivity : AppCompatActivity(),
                     app.settingsRepository.settingsFlow.collect { settings ->
                         currentSettings = settings
                         SettingsActivity.applyNightMode(settings.themeMode)
+                        syncSystemBarAppearance()
                         app.runtimeProvider.applySettings(settings)
                         if (!settings.dynamicToolbar) {
                             resetToolbarVisible(animate = true)
                         }
+                        if (!settings.autoHideStatusBar) {
+                            setStatusBarAutoHidden(false, animate = true)
+                        }
+                        if (!settings.videoAssistantEnabled) {
+                            hideVideoAssistantFab()
+                            videoPlayerHudController.hide(restoreWebControls = true)
+                        } else {
+                            updateVideoAssistantFab(app.videoAssistantBridge.state.value)
+                        }
+                        applyGeckoViewportInsets()
                     }
                 }
                 launch {
@@ -723,6 +1035,23 @@ class MainActivity : AppCompatActivity(),
                 launch {
                     app.extensionManager.status.collect { status ->
                         renderUBlockStatus(status)
+                    }
+                }
+                launch {
+                    app.videoAssistantBridge.state.collect { videoState ->
+                        videoPlayerHudController.onVideoStateUpdated(videoState)
+                        updateVideoAssistantFab(videoState)
+                        if (isFullscreen &&
+                            currentSettings.videoAssistantEnabled &&
+                            !isInPictureInPictureMode &&
+                            videoState.hasActiveVideo &&
+                            !videoPlayerHudController.isActive
+                        ) {
+                            videoPlayerHudController.show(videoState)
+                        }
+                        if (isInPictureInPictureMode) {
+                            runCatching { setPictureInPictureParams(buildPipParams(videoState)) }
+                        }
                     }
                 }
             }
@@ -845,31 +1174,190 @@ class MainActivity : AppCompatActivity(),
         }
     }
 
-    // --- Fullscreen Video ---
+    // --- Native Video Assistant, Fullscreen Video & Picture-in-Picture ---
 
-    private fun handleFullscreen(enter: Boolean) {
-        isFullscreen = enter
+    private fun setupVideoAssistant() {
+        videoPlayerHudController = VideoPlayerHudController(
+            activity = this,
+            binding = binding.videoPlayerHud,
+            bridge = app.videoAssistantBridge,
+            onRequestExitFullscreen = { exitActiveVideoFullscreen() },
+            onRequestPip = { enterVideoPipMode() }
+        )
+
+        val pipFilter = IntentFilter().apply {
+            addAction(ACTION_PIP_REWIND)
+            addAction(ACTION_PIP_PLAY_PAUSE)
+            addAction(ACTION_PIP_FORWARD)
+        }
+        ContextCompat.registerReceiver(
+            this,
+            pipActionReceiver,
+            pipFilter,
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+    }
+
+    private fun updateVideoAssistantFab(videoState: VideoPlaybackState) {
+        val shouldShow = currentSettings.videoAssistantEnabled &&
+            !isFullscreen &&
+            !isInPictureInPictureMode &&
+            !isImeVisible &&
+            videoState.hasActiveVideo &&
+            (videoState.isPlaying || videoState.currentTimeSec > 0.0)
+
+        if (!shouldShow) {
+            hideVideoAssistantFab()
+            return
+        }
+
+        val isNewVideo = videoState.videoId != lastFabVideoId
+        lastFabVideoId = videoState.videoId
+        if (binding.btnVideoAssistantFab.visibility != View.VISIBLE) {
+            binding.btnVideoAssistantFab.visibility = View.VISIBLE
+            binding.btnVideoAssistantFab.extend()
+            fabShrinkHandler.removeCallbacks(shrinkVideoFabRunnable)
+            fabShrinkHandler.postDelayed(shrinkVideoFabRunnable, FAB_AUTO_SHRINK_MS)
+        } else if (isNewVideo) {
+            binding.btnVideoAssistantFab.extend()
+            fabShrinkHandler.removeCallbacks(shrinkVideoFabRunnable)
+            fabShrinkHandler.postDelayed(shrinkVideoFabRunnable, FAB_AUTO_SHRINK_MS)
+        }
+    }
+
+    private fun hideVideoAssistantFab() {
+        fabShrinkHandler.removeCallbacks(shrinkVideoFabRunnable)
+        binding.btnVideoAssistantFab.visibility = View.GONE
+    }
+
+    private fun exitActiveVideoFullscreen() {
+        if (isCssFallbackFullscreen) {
+            app.videoAssistantBridge.sendExitFullscreen()
+            handleFullscreen(false, isCssFallback = true)
+        } else {
+            app.tabManager.getActiveTab()?.session?.exitFullScreen()
+            app.videoAssistantBridge.sendExitFullscreen()
+        }
+    }
+
+    private fun handleFullscreen(enter: Boolean, isCssFallback: Boolean = false) {
         val controller = WindowCompat.getInsetsController(window, window.decorView)
         if (enter) {
-            orientationBeforeFullscreen = requestedOrientation
+            if (!isFullscreen) {
+                orientationBeforeFullscreen = requestedOrientation
+            }
+            isFullscreen = true
+            isCssFallbackFullscreen = isCssFallback
+            hideVideoAssistantFab()
             binding.bottomBarContainer.visibility = View.GONE
             binding.uBlockBanner.visibility = View.GONE
             binding.findInPageBar.visibility = View.GONE
             binding.geckoView.setDynamicToolbarMaxHeight(0)
             binding.geckoView.setVerticalClipping(0)
+            applyGeckoViewportInsets()
             controller.systemBarsBehavior =
                 WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             controller.hide(WindowInsetsCompat.Type.systemBars())
-            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+
+            val videoState = app.videoAssistantBridge.state.value
+            requestedOrientation = if (videoState.isVerticalVideo) {
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+            } else {
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            }
+
+            if (currentSettings.videoAssistantEnabled && (videoState.hasActiveVideo || isCssFallback)) {
+                videoPlayerHudController.show(videoState)
+            }
         } else {
+            isFullscreen = false
+            isCssFallbackFullscreen = false
+            videoPlayerHudController.hide(restoreWebControls = true)
+            isStatusBarAutoHidden = false
+            statusBarScrollAccum = 0
             controller.show(WindowInsetsCompat.Type.systemBars())
             requestedOrientation = orientationBeforeFullscreen
-            binding.bottomBarContainer.visibility = View.VISIBLE
+            if (!isInPictureInPictureMode) {
+                binding.bottomBarContainer.visibility = View.VISIBLE
+            }
             if (toolbarHeightPx > 0) {
                 binding.geckoView.setDynamicToolbarMaxHeight(toolbarHeightPx)
             }
             resetToolbarVisible(animate = false)
+            applyGeckoViewportInsets()
+            updateVideoAssistantFab(app.videoAssistantBridge.state.value)
         }
+    }
+
+    private fun enterVideoPipMode() {
+        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+            Toast.makeText(this, R.string.video_pip_unavailable, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val state = app.videoAssistantBridge.state.value
+        runCatching {
+            enterPictureInPictureMode(buildPipParams(state))
+        }.onFailure {
+            Toast.makeText(this, R.string.video_pip_unavailable, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun buildPipParams(state: VideoPlaybackState): PictureInPictureParams {
+        val rawW = state.videoWidth.coerceAtLeast(1)
+        val rawH = state.videoHeight.coerceAtLeast(1)
+        val ratioFloat = rawW.toFloat() / rawH.toFloat()
+        val clampedRatio = when {
+            ratioFloat < 0.42f -> Rational(42, 100)
+            ratioFloat > 2.38f -> Rational(238, 100)
+            else -> Rational(rawW, rawH)
+        }
+
+        val actions = listOf(
+            createPipAction(
+                iconRes = R.drawable.ic_replay_10,
+                title = getString(R.string.cd_video_rewind_10),
+                action = ACTION_PIP_REWIND,
+                requestCode = 701
+            ),
+            createPipAction(
+                iconRes = if (state.isPlaying) R.drawable.ic_pause else R.drawable.ic_play,
+                title = getString(R.string.cd_video_play_pause),
+                action = ACTION_PIP_PLAY_PAUSE,
+                requestCode = 702
+            ),
+            createPipAction(
+                iconRes = R.drawable.ic_forward_10,
+                title = getString(R.string.cd_video_forward_10),
+                action = ACTION_PIP_FORWARD,
+                requestCode = 703
+            )
+        )
+
+        return PictureInPictureParams.Builder()
+            .setAspectRatio(clampedRatio)
+            .setActions(actions)
+            .build()
+    }
+
+    private fun createPipAction(
+        iconRes: Int,
+        title: String,
+        action: String,
+        requestCode: Int
+    ): RemoteAction {
+        val intent = Intent(action).setPackage(packageName)
+        val pendingIntent = PendingIntent.getBroadcast(
+            this,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return RemoteAction(
+            Icon.createWithResource(this, iconRes),
+            title,
+            title,
+            pendingIntent
+        )
     }
 
     // --- Security Dialogs (Downloads, External Apps, WebExtension Installs) ---
@@ -1049,6 +1537,14 @@ class MainActivity : AppCompatActivity(),
         openUBlockDashboardOrInstall()
     }
 
+    override fun onMenuOpenUserscripts() {
+        startActivity(Intent(this, UserscriptsActivity::class.java))
+    }
+
+    override fun onMenuInvokeUserscriptCommand(command: UserscriptMenuCommand) {
+        app.userscriptEngine.invokeMenuCommand(command)
+    }
+
     override fun onMenuOpenBrowserSettings() {
         settingsLauncher.launch(Intent(this, SettingsActivity::class.java))
     }
@@ -1067,6 +1563,91 @@ class MainActivity : AppCompatActivity(),
                     .show()
             }
             .show()
+    }
+
+    // --- Native Userscript Auto-Detection (.user.js) ---
+
+    private fun interceptAndPromptUserscriptUrl(url: String, session: GeckoSession) {
+        Toast.makeText(this, R.string.userscript_fetching, Toast.LENGTH_SHORT).show()
+        lifecycleScope.launch {
+            val fetched = app.userscriptEngine.repository.fetchRemoteScriptText(url)
+            val code = fetched.getOrNull()
+            if (code != null && UserscriptParser.hasMetadataHeader(code)) {
+                promptUserscriptInstall(code = code, sourceUrl = url)
+            } else {
+                // Not a valid userscript — load normally without intercepting again
+                bypassedUserscriptUrls += url
+                session.loadUri(url)
+            }
+        }
+    }
+
+    private fun handleUserscriptExternalResponse(
+        response: WebResponse,
+        meta: com.example.security.DownloadMetadata
+    ) {
+        lifecycleScope.launch {
+            val code = withContext(Dispatchers.IO) {
+                runCatching {
+                    response.body?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                }.getOrNull()
+            }
+            if (!code.isNullOrBlank() && UserscriptParser.hasMetadataHeader(code)) {
+                promptUserscriptInstall(
+                    code = code,
+                    sourceUrl = response.uri,
+                    fallbackName = meta.fileName.removeSuffix(".user.js")
+                )
+            } else {
+                Snackbar.make(
+                    binding.rootContainer,
+                    "Tệp .user.js không chứa khối // ==UserScript== hợp lệ",
+                    Snackbar.LENGTH_LONG
+                ).setAnchorView(binding.bottomBarContainer).show()
+            }
+        }
+    }
+
+    private suspend fun promptUserscriptInstall(
+        code: String,
+        sourceUrl: String,
+        fallbackName: String = "Downloaded Script"
+    ) {
+        val parsed = UserscriptParser.parse(code, fallbackName = fallbackName, sourceUrl = sourceUrl)
+        val existing = app.userscriptEngine.repository.findExistingByIdentity(parsed.namespace, parsed.name)
+        UserscriptInstallDialog.show(
+            context = this,
+            meta = parsed,
+            sourceCode = code,
+            sourceUrl = sourceUrl,
+            isUpdate = existing != null
+        ) {
+            lifecycleScope.launch {
+                when (
+                    val res = app.userscriptEngine.repository.saveOrInstallScript(
+                        sourceCode = code,
+                        sourceUrl = sourceUrl,
+                        fallbackName = fallbackName
+                    )
+                ) {
+                    is ScriptInstallResult.Installed -> {
+                        val msg = if (res.isUpdate) {
+                            getString(R.string.userscript_updated_msg, res.script.name, res.script.version)
+                        } else {
+                            getString(R.string.userscript_installed_msg, res.script.name)
+                        }
+                        Snackbar.make(binding.rootContainer, msg, Snackbar.LENGTH_LONG)
+                            .setAnchorView(binding.bottomBarContainer)
+                            .show()
+                    }
+                    is ScriptInstallResult.Failure -> {
+                        Snackbar.make(binding.rootContainer, res.message, Snackbar.LENGTH_LONG)
+                            .setAnchorView(binding.bottomBarContainer)
+                            .show()
+                    }
+                }
+            }
+        }
     }
 
     // --- Helpers ---
@@ -1100,5 +1681,12 @@ class MainActivity : AppCompatActivity(),
     private fun hideKeyboard() {
         val imm = getSystemService(InputMethodManager::class.java)
         currentFocus?.let { imm?.hideSoftInputFromWindow(it.windowToken, 0) }
+    }
+
+    companion object {
+        private const val FAB_AUTO_SHRINK_MS = 4000L
+        private const val ACTION_PIP_REWIND = "com.example.action.PIP_VIDEO_REWIND"
+        private const val ACTION_PIP_PLAY_PAUSE = "com.example.action.PIP_VIDEO_PLAY_PAUSE"
+        private const val ACTION_PIP_FORWARD = "com.example.action.PIP_VIDEO_FORWARD"
     }
 }
