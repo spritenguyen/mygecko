@@ -13,42 +13,46 @@
 
 ---
 
-## Hướng dẫn Thiết lập Tự động Build & Cập nhật 0 đồng
+## Tự động Build APK & Tự động Cập nhật GeckoView trên GitHub (0 đồng)
 
-### 1. Tạo Keystore ký APK Release (chỉ làm 1 lần)
+Dự án đi kèm sẵn 2 GitHub Actions workflow chạy hoàn toàn miễn phí trên GitHub (không cần cài thêm ứng dụng bên thứ ba):
+
+1. **`Build & Release GeckoLite APK` (`.github/workflows/build-release.yml`):**
+   - Tự động build APK mỗi khi **push lên `main`**, **mở Pull Request**, **tạo tag `v*`**, hoặc **bấm chạy tay (`Run workflow`)**.
+   - Luôn đính kèm file `.apk` trong mục **Actions → Chọn lượt chạy → Artifacts** để tải về cài trực tiếp (chưa cần cấu hình Release Secrets vẫn tự build APK Debug cài được ngay).
+   - Khi tạo tag `v*` hoặc bấm chạy tay tích chọn **Publish APK to GitHub Releases**, APK được tự động đăng lên **GitHub Releases**.
+2. **`Auto-Update GeckoView` (`.github/workflows/update-geckoview.yml`):**
+   - Tự động chạy **hằng ngày lúc 02:00 UTC (09:00 giờ VN)** (hoặc bấm chạy tay bất cứ lúc nào).
+   - Kiểm tra phiên bản GeckoView Stable mới nhất trên Mozilla Maven, tự nâng phiên bản trong `gradle/libs.versions.toml`, tự tăng `versionCode`/`versionName`, **biên dịch kiểm chứng trước**, rồi tự tạo **Pull Request** gắn nhãn `security-update`.
+
+### Bước 1: Bật quyền tạo Pull Request cho GitHub Actions (1 lần duy nhất)
+Vào **Repository → Settings → Actions → General → Workflow permissions**:
+- Chọn **Read and write permissions**
+- Tích chọn **Allow GitHub Actions to create and approve pull requests** → bấm **Save**
+
+### Bước 2: (Khuyên dùng) Tạo Keystore ký APK Release cho máy Samsung
+Nếu muốn APK Release `arm64-v8a` nhỏ gọn (~55–65MB) và bật R8 tối ưu:
 ```bash
 keytool -genkey -v -keystore my-upload-key.jks \
   -keyalg RSA -keysize 2048 -validity 10000 \
   -alias upload
 ```
-
-Chuyển file keystore sang chuỗi Base64:
+Chuyển keystore sang chuỗi Base64:
 ```bash
 base64 -w 0 my-upload-key.jks
 ```
-
-### 2. Nạp GitHub Secrets
 Vào **Repository → Settings → Secrets and variables → Actions** và thêm 3 biến:
 - `KEYSTORE_BASE64`: Chuỗi Base64 của `my-upload-key.jks`
 - `KEYSTORE_PASSWORD`: Mật khẩu keystore
 - `KEY_PASSWORD`: Mật khẩu key alias `upload`
 
-### 3. Kích hoạt Renovate tự vá bảo mật GeckoView
-Cài app **Mend Renovate** miễn phí cho repository GitHub của bạn. File `renovate.json` đã cấu hình sẵn để theo dõi `org.mozilla.geckoview:*` tại `https://maven.mozilla.org/maven2/` và tự mở Pull Request gắn nhãn `security-update` mỗi khi Mozilla phát hành bản vá mới.
+*(Nếu chưa nạp 3 Secrets này, GitHub Actions vẫn tự giải mã `debug.keystore.base64` để build APK Debug cài đặt bình thường).*
 
-### 4. Phát hành & Cập nhật tự động trên Samsung bằng Obtainium
-1. Sau khi merge PR cập nhật GeckoView, tạo tag release mới:
-   ```bash
-   git tag v1.0.1 && git push origin v1.0.1
-   ```
-2. GitHub Actions tự động build APK `arm64-v8a` đã ký và đính kèm lên **GitHub Releases**.
-3. Cài **Obtainium** (từ GitHub/F-Droid) trên máy Samsung, dán link repo GitHub của dự án → Obtainium sẽ tự báo cập nhật và cài đè giữ nguyên toàn bộ dấu trang, cài đặt và bộ lọc uBlock Origin.
+### Bước 3: Tự động cập nhật trên Samsung bằng Obtainium
+1. Khi GitHub mở PR nâng cấp GeckoView mới (đã có tích xanh biên dịch thành công), bấm **Merge pull request**.
+2. Vào **Actions → Build & Release GeckoLite APK → Run workflow**, tích chọn **Publish APK to GitHub Releases** (hoặc đẩy tag `git tag v1.0.1 && git push origin v1.0.1`).
+3. Cài **Obtainium** (GitHub/F-Droid) trên máy Samsung, dán link repo GitHub của dự án → Obtainium sẽ tự báo cập nhật và cài đè giữ nguyên toàn bộ dấu trang, cài đặt và bộ lọc uBlock Origin.
 
-### 5. Bật bộ lọc tiếng Việt trong uBlock Origin
+### Bật bộ lọc tiếng Việt trong uBlock Origin
 1. Bấm biểu tượng **Khiên** trên thanh địa chỉ → bấm **Bảng điều khiển (Dashboard)**.
-2. Vào thẻ **Danh sách bộ lọc (Filter lists)** → mở mục **Khu vực, ngôn ngữ** → tick **VIE: ABPVN List** và mục **Phiền toái (AdGuard Annoyances)** → bấm **Áp dụng thay đổi**.
-
-### Build đa kiến trúc (tùy chọn)
-```bash
-./gradlew assembleRelease -PuniversalApk=true
-```
+2. Vào thẻ **Danh sách bộ lọc (Filter lists)** → mở mục **Khu vực, ngôn ngữ** → tick **VIE: ABPVN List** và **AdGuard Annoyances** → bấm **Áp dụng thay đổi**.
