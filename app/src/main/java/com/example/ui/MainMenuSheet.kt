@@ -1,6 +1,8 @@
 package com.example.ui
 
+import android.content.Intent
 import android.os.Bundle
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.LayoutInflater
@@ -12,6 +14,8 @@ import androidx.core.content.ContextCompat
 import com.example.BrowserApplication
 import com.example.R
 import com.example.databinding.BottomSheetMenuBinding
+import com.example.userscript.ActivePageScript
+import com.example.userscript.ScriptRunStatus
 import com.example.userscript.UserscriptMenuCommand
 import com.google.android.material.bottomsheet.BottomSheetDialogFragment
 
@@ -66,11 +70,15 @@ class MainMenuSheet : BottomSheetDialogFragment() {
 
         val app = requireActivity().application as BrowserApplication
         val activeScripts = app.userscriptEngine.activePageScripts.value
-        binding.menuUserscripts.text = if (activeScripts.isNotEmpty()) {
-            getString(R.string.menu_userscripts_active_format, activeScripts.size)
-        } else {
-            getString(R.string.menu_userscripts)
+        val runningCount = activeScripts.count { it.status == ScriptRunStatus.RUNNING }
+        val errorCount = activeScripts.count { it.status == ScriptRunStatus.ERROR }
+
+        binding.menuUserscripts.text = when {
+            errorCount > 0 -> getString(R.string.menu_userscripts_status_error_format, runningCount, errorCount)
+            runningCount > 0 -> getString(R.string.menu_userscripts_active_format, runningCount)
+            else -> getString(R.string.menu_userscripts)
         }
+        renderUserscriptPageStatus(app, activeScripts)
 
         val commands = app.userscriptEngine.menuCommands.value
         renderUserscriptCommands(commands)
@@ -118,6 +126,119 @@ class MainMenuSheet : BottomSheetDialogFragment() {
         binding.menuClearData.setOnClickListener {
             listener?.onMenuQuickClearData()
             dismiss()
+        }
+    }
+
+    private fun renderUserscriptPageStatus(app: BrowserApplication, scripts: List<ActivePageScript>) {
+        val container = binding.userscriptStatusContainer
+        container.removeAllViews()
+        if (scripts.isEmpty()) {
+            binding.userscriptStatusSection.visibility = View.GONE
+            return
+        }
+        binding.userscriptStatusSection.visibility = View.VISIBLE
+
+        val density = resources.displayMetrics.density
+        val minTouchPx = (48 * density).toInt()
+        val padH = (6 * density).toInt()
+        val outVal = TypedValue()
+        requireContext().theme.resolveAttribute(android.R.attr.selectableItemBackground, outVal, true)
+
+        val okColor = ContextCompat.getColor(requireContext(), R.color.accent_shield_active)
+        val errColor = ContextCompat.getColor(requireContext(), R.color.accent_danger)
+        val mutedColor = ContextCompat.getColor(requireContext(), R.color.text_secondary)
+        val primaryColor = ContextCompat.getColor(requireContext(), R.color.text_primary)
+
+        scripts.forEach { item ->
+            val row = LinearLayout(requireContext()).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+                minimumHeight = minTouchPx
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(padH, 0, padH, 0)
+                setBackgroundResource(outVal.resourceId)
+                isClickable = true
+                isFocusable = true
+            }
+
+            val dot = TextView(requireContext()).apply {
+                text = when (item.status) {
+                    ScriptRunStatus.RUNNING -> "●"
+                    ScriptRunStatus.ERROR -> "●"
+                    ScriptRunStatus.MATCHED -> "○"
+                }
+                textSize = 14f
+                setTextColor(
+                    when (item.status) {
+                        ScriptRunStatus.RUNNING -> okColor
+                        ScriptRunStatus.ERROR -> errColor
+                        ScriptRunStatus.MATCHED -> mutedColor
+                    }
+                )
+                setPadding(0, 0, (8 * density).toInt(), 0)
+            }
+
+            val titleCol = LinearLayout(requireContext()).apply {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                orientation = LinearLayout.VERTICAL
+            }
+
+            val tvName = TextView(requireContext()).apply {
+                text = item.name
+                textSize = 13.5f
+                setTextColor(primaryColor)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+
+            val statusText = when (item.status) {
+                ScriptRunStatus.RUNNING -> "Đang chạy • ${app.userscriptEngine.formatWorldLabel(item.world)}"
+                ScriptRunStatus.ERROR -> "Lỗi: ${item.lastError.ifBlank { "Chạm để xem chi tiết" }}"
+                ScriptRunStatus.MATCHED -> "Đã khớp @match • Đang chờ tiêm mã"
+            }
+            val tvSub = TextView(requireContext()).apply {
+                text = statusText
+                textSize = 11.5f
+                setTextColor(if (item.status == ScriptRunStatus.ERROR) errColor else mutedColor)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+
+            titleCol.addView(tvName)
+            titleCol.addView(tvSub)
+
+            val tvLogHint = TextView(requireContext()).apply {
+                text = "Log"
+                textSize = 12f
+                setTextColor(ContextCompat.getColor(requireContext(), R.color.accent_primary))
+                setPadding((8 * density).toInt(), 0, 0, 0)
+            }
+
+            row.addView(dot)
+            row.addView(titleCol)
+            row.addView(tvLogHint)
+
+            row.setOnClickListener {
+                val hostActivity = activity ?: return@setOnClickListener
+                UserscriptLogDialog.show(
+                    context = hostActivity,
+                    scriptId = item.scriptId,
+                    scriptName = item.name,
+                    engine = app.userscriptEngine,
+                    onOpenEditor = {
+                        val intent = Intent(hostActivity, UserscriptEditorActivity::class.java).apply {
+                            putExtra(UserscriptEditorActivity.EXTRA_SCRIPT_ID, item.scriptId)
+                        }
+                        hostActivity.startActivity(intent)
+                    }
+                )
+                dismiss()
+            }
+
+            container.addView(row)
         }
     }
 

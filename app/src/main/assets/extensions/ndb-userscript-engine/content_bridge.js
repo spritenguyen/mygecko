@@ -5,7 +5,6 @@
   if (window.__NDB_USERSCRIPT_BRIDGE_LOADED__) return;
   window.__NDB_USERSCRIPT_BRIDGE_LOADED__ = true;
 
-  const pageUrl = window.location.href;
   const isTopFrame = (function () {
     try {
       return window === window.top;
@@ -15,7 +14,9 @@
   })();
 
   const menuCallbacks = new Map();
+  const executedScriptIds = new Set();
   let menuCounter = 0;
+  let lastKnownUrl = window.location.href;
 
   browser.runtime.onMessage.addListener((msg) => {
     if (!msg || msg.action !== "invokeMenuCommand") return;
@@ -84,47 +85,58 @@
     return style;
   }
 
-  function runAtStage(runAt, fn) {
-    const stage = (runAt || "document-idle").toLowerCase();
-    if (stage === "document-start") {
+  function whenBodyReady(fn) {
+    if (document.body) {
       fn();
       return;
     }
-    if (stage === "document-body") {
+    const obs = new MutationObserver(() => {
       if (document.body) {
+        obs.disconnect();
         fn();
-        return;
       }
-      const obs = new MutationObserver(() => {
-        if (document.body) {
-          obs.disconnect();
-          fn();
+    });
+    obs.observe(document.documentElement || document, { childList: true, subtree: true });
+  }
+
+  function reportRun(scriptId, scriptName, world, status, errorMessage) {
+    sendToNative({
+      action: "scriptRunReport",
+      scriptId,
+      scriptName: String(scriptName || "Userscript"),
+      pageUrl: window.location.href,
+      world: String(world || "content"),
+      status: String(status || "running"),
+      errorMessage: String(errorMessage || "")
+    });
+  }
+
+  function reportLog(scriptId, scriptName, level, message) {
+    sendToNative({
+      action: "scriptLog",
+      scriptId,
+      scriptName: String(scriptName || "Userscript"),
+      pageUrl: window.location.href,
+      level: String(level || "log"),
+      message: String(message || "")
+    });
+  }
+
+  function formatLogArgs(args) {
+    const parts = [];
+    for (let i = 0; i < args.length; i++) {
+      const v = args[i];
+      if (typeof v === "string") {
+        parts.push(v);
+      } else {
+        try {
+          parts.push(JSON.stringify(v));
+        } catch (_) {
+          parts.push(String(v));
         }
-      });
-      obs.observe(document.documentElement || document, { childList: true, subtree: true });
-      return;
-    }
-    if (stage === "document-end") {
-      if (document.readyState !== "loading") {
-        fn();
-      } else {
-        document.addEventListener("DOMContentLoaded", fn, { once: true });
       }
-      return;
     }
-    // document-idle (default)
-    const scheduleIdle = () => {
-      if (typeof window.requestIdleCallback === "function") {
-        window.requestIdleCallback(() => fn(), { timeout: 300 });
-      } else {
-        setTimeout(fn, 0);
-      }
-    };
-    if (document.readyState === "complete" || document.readyState === "interactive") {
-      scheduleIdle();
-    } else {
-      document.addEventListener("DOMContentLoaded", scheduleIdle, { once: true });
-    }
+    return parts.join(" ").slice(0, 1000);
   }
 
   function createGmSandbox(scriptObj) {
@@ -230,7 +242,7 @@
       });
     }
 
-    function GM_notification(detailsOrText, title, image, onclick) {
+    function GM_notification(detailsOrText, title) {
       let notifTitle = scriptObj.name || "Userscript";
       let notifText = "";
       if (detailsOrText && typeof detailsOrText === "object") {
@@ -256,7 +268,7 @@
         scriptId,
         scriptName: scriptObj.name || "Userscript",
         caption: String(caption || "Command"),
-        pageUrl
+        pageUrl: window.location.href
       });
       return commandId;
     }
@@ -266,7 +278,7 @@
       sendToNative({
         action: "gmUnregisterMenuCommand",
         commandId: String(commandId || ""),
-        pageUrl
+        pageUrl: window.location.href
       });
     }
 
@@ -281,7 +293,9 @@
     }
 
     function GM_log() {
+      const formatted = formatLogArgs(arguments);
       console.log.apply(console, [`[${scriptObj.name}]`].concat(Array.prototype.slice.call(arguments)));
+      reportLog(scriptId, scriptObj.name, "log", formatted);
     }
 
     function GM_xmlhttpRequest(details) {
@@ -402,7 +416,7 @@
 
     const GM_info = {
       scriptHandler: "NDB Userscript Engine",
-      version: "1.0.0",
+      version: "1.1.0",
       script: {
         name: scriptObj.name || "",
         namespace: scriptObj.namespace || "",
@@ -423,7 +437,7 @@
       addStyle: (css) => Promise.resolve(GM_addStyle(css)),
       openInTab: (url, opts) => Promise.resolve(GM_openInTab(url, opts)),
       setClipboard: (text) => { GM_setClipboard(text); return Promise.resolve(); },
-      notification: (d, t, i, c) => { GM_notification(d, t, i, c); return Promise.resolve(); },
+      notification: (d, t) => { GM_notification(d, t); return Promise.resolve(); },
       registerMenuCommand: (cap, cb) => Promise.resolve(GM_registerMenuCommand(cap, cb)),
       unregisterMenuCommand: (id) => { GM_unregisterMenuCommand(id); return Promise.resolve(); },
       getResourceText: (name) => Promise.resolve(GM_getResourceText(name)),
@@ -453,111 +467,117 @@
     };
   }
 
-  function tryInjectIntoPageWorld(combinedCode, scriptName) {
+  function tryRunInPageWorld(meta, fullCode, injectedCspNonce) {
     try {
       const markerKey = "__ndb_us_ran_" + Math.random().toString(36).slice(2);
+      const errKey = "__ndb_us_err_" + Math.random().toString(36).slice(2);
+      const gmInfoJson = JSON.stringify({
+        scriptHandler: "NDB Userscript Engine",
+        version: "1.1.0",
+        script: {
+          name: meta.name || "",
+          namespace: meta.namespace || "",
+          version: meta.version || "1.0.0",
+          author: meta.author || "",
+          description: meta.description || ""
+        }
+      });
+
       const wrapped =
-        `try { window[${JSON.stringify(markerKey)}] = true; } catch(_) {}\n` +
-        `(function(){\n${combinedCode}\n})();\n//# sourceURL=ndb-userscript://${encodeURIComponent(scriptName || "script")}.user.js`;
+        `(function(){\n` +
+        `  try { window[${JSON.stringify(markerKey)}] = true; } catch(_) {}\n` +
+        `  var unsafeWindow = window;\n` +
+        `  var GM_info = ${gmInfoJson};\n` +
+        `  try {\n${fullCode}\n  } catch (e) {\n` +
+        `    try { window[${JSON.stringify(errKey)}] = (e && (e.stack || e.message)) ? String(e.stack || e.message) : String(e); } catch(_) {}\n` +
+        `  }\n` +
+        `})();\n//# sourceURL=ndb-userscript://${encodeURIComponent(meta.name || "script")}.user.js`;
+
       const scriptEl = document.createElement("script");
-      const nonce = findPageScriptNonce();
+      const nonce = injectedCspNonce || findPageScriptNonce();
       if (nonce) scriptEl.setAttribute("nonce", nonce);
-      scriptEl.textContent = wrapped;
+
+      // Handle Trusted Types if present on page
+      const pageWin = window.wrappedJSObject || window;
+      try {
+        if (pageWin && pageWin.trustedTypes && typeof pageWin.trustedTypes.createPolicy === "function") {
+          if (!window.__ndbTrustedPolicy) {
+            try {
+              const policyOpts = { createScript: function (s) { return s; } };
+              const exportedOpts = typeof cloneInto === "function"
+                ? cloneInto(policyOpts, pageWin, { cloneFunctions: true })
+                : policyOpts;
+              window.__ndbTrustedPolicy = pageWin.trustedTypes.createPolicy("ndb-userscript-policy", exportedOpts);
+            } catch (_) {
+              window.__ndbTrustedPolicy = null;
+            }
+          }
+          if (window.__ndbTrustedPolicy) {
+            scriptEl.textContent = window.__ndbTrustedPolicy.createScript(wrapped);
+          } else {
+            scriptEl.textContent = wrapped;
+          }
+        } else {
+          scriptEl.textContent = wrapped;
+        }
+      } catch (_) {
+        return { executed: false, error: "" };
+      }
+
       const parent = document.head || document.documentElement;
-      if (!parent) return false;
+      if (!parent) return { executed: false, error: "" };
       parent.appendChild(scriptEl);
       scriptEl.remove();
 
-      const pageWin = window.wrappedJSObject || window;
-      const didRun = Boolean(pageWin[markerKey]);
-      try { delete pageWin[markerKey]; } catch (_) {}
-      return didRun;
+      const didRun = Boolean(pageWin && pageWin[markerKey]);
+      const errText = (pageWin && pageWin[errKey]) ? String(pageWin[errKey]) : "";
+      try { if (pageWin) delete pageWin[markerKey]; } catch (_) {}
+      try { if (pageWin) delete pageWin[errKey]; } catch (_) {}
+      return { executed: didRun, error: errText };
     } catch (_) {
-      return false;
+      return { executed: false, error: "" };
     }
   }
 
-  function executeUserscript(scriptObj) {
-    const requiresCode = Array.isArray(scriptObj.requires) && scriptObj.requires.length > 0
-      ? scriptObj.requires.join("\n;\n") + "\n;\n"
-      : "";
-    const fullCode = requiresCode + (scriptObj.sourceCode || "");
+  function markScriptStarted(scriptId) {
+    if (executedScriptIds.has(scriptId)) return false;
+    executedScriptIds.add(scriptId);
+    return true;
+  }
 
-    const grants = Array.isArray(scriptObj.grants) ? scriptObj.grants : [];
-    const isGrantNone = grants.length === 1 && String(grants[0]).toLowerCase() === "none";
+  // Expose zero-eval host API to scripts compiled via browser.tabs.executeScript
+  window.__NDB_US_HOST__ = {
+    createSandbox: createGmSandbox,
+    tryRunInPageWorld,
+    whenBodyReady,
+    reportRun,
+    reportLog,
+    markScriptStarted
+  };
 
-    // When @grant none, try native page-world injection first (Tampermonkey semantics),
-    // falling back to isolated sandbox with wrappedJSObject if page CSP blocks inline scripts.
-    if (isGrantNone) {
-      if (tryInjectIntoPageWorld(fullCode, scriptObj.name)) {
-        return;
-      }
-    }
+  function requestInjectionForCurrentUrl() {
+    sendToNative({
+      action: "injectFrameScripts",
+      url: window.location.href,
+      isTopFrame,
+      alreadyExecutedIds: Array.from(executedScriptIds)
+    });
+  }
 
-    const gm = createGmSandbox(scriptObj);
-    const unsafeWin = window.wrappedJSObject || window;
+  // Initial injection request at document_start
+  requestInjectionForCurrentUrl();
 
-    try {
-      const runner = new Function(
-        "unsafeWindow",
-        "GM",
-        "GM_info",
-        "GM_getValue",
-        "GM_setValue",
-        "GM_deleteValue",
-        "GM_listValues",
-        "GM_addValueChangeListener",
-        "GM_removeValueChangeListener",
-        "GM_addStyle",
-        "GM_xmlhttpRequest",
-        "GM_openInTab",
-        "GM_setClipboard",
-        "GM_notification",
-        "GM_registerMenuCommand",
-        "GM_unregisterMenuCommand",
-        "GM_getResourceText",
-        "GM_getResourceURL",
-        "GM_log",
-        fullCode + `\n//# sourceURL=ndb-userscript://${encodeURIComponent(scriptObj.name || "script")}.user.js`
-      );
-      runner.call(
-        window,
-        unsafeWin,
-        gm.GM,
-        gm.GM_info,
-        gm.GM_getValue,
-        gm.GM_setValue,
-        gm.GM_deleteValue,
-        gm.GM_listValues,
-        gm.GM_addValueChangeListener,
-        gm.GM_removeValueChangeListener,
-        gm.GM_addStyle,
-        gm.GM_xmlhttpRequest,
-        gm.GM_openInTab,
-        gm.GM_setClipboard,
-        gm.GM_notification,
-        gm.GM_registerMenuCommand,
-        gm.GM_unregisterMenuCommand,
-        gm.GM_getResourceText,
-        gm.GM_getResourceURL,
-        gm.GM_log
-      );
-    } catch (err) {
-      console.error(`[NDB Userscript] Failed executing "${scriptObj.name}":`, err);
+  // SPA navigation watcher (YouTube, X/Twitter, Facebook, Reddit, GitHub Turbo)
+  function checkSpaUrlChange() {
+    const nowUrl = window.location.href;
+    if (nowUrl && nowUrl !== lastKnownUrl) {
+      lastKnownUrl = nowUrl;
+      requestInjectionForCurrentUrl();
     }
   }
 
-  // Request matching scripts immediately at document_start
-  sendToNative({
-    action: "getMatchingScripts",
-    url: pageUrl,
-    isTopFrame
-  }).then((res) => {
-    if (!res || !res.ok || !Array.isArray(res.scripts) || res.scripts.length === 0) {
-      return;
-    }
-    for (const scriptObj of res.scripts) {
-      runAtStage(scriptObj.runAt, () => executeUserscript(scriptObj));
-    }
-  });
+  window.addEventListener("popstate", checkSpaUrlChange, true);
+  window.addEventListener("hashchange", checkSpaUrlChange, true);
+  window.addEventListener("yt-navigate-finish", checkSpaUrlChange, true);
+  setInterval(checkSpaUrlChange, 650);
 })();

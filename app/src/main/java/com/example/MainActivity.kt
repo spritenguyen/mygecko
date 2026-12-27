@@ -19,6 +19,7 @@ import android.os.Looper
 import android.text.Editable
 import android.text.TextWatcher
 import android.util.Rational
+import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
@@ -528,7 +529,13 @@ class MainActivity : AppCompatActivity(),
         }
 
         binding.btnShield.setOnClickListener {
-            app.extensionManager.triggerShieldAction()
+            app.extensionManager.triggerShieldAction(app.tabManager.getActiveTab()?.session)
+        }
+
+        binding.btnShield.setOnLongClickListener { view ->
+            view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            openUBlockDashboardOrInstall()
+            true
         }
 
         binding.btnBannerInstall.setOnClickListener {
@@ -683,15 +690,34 @@ class MainActivity : AppCompatActivity(),
             }
         }
 
+        app.extensionManager.liveSessionsProvider = {
+            app.tabManager.getLiveSessions()
+        }
+
+        app.userscriptEngine.liveSessionsProvider = {
+            app.tabManager.getLiveSessions()
+        }
+
         app.extensionManager.onRequestInstallConfirmation = { req ->
             runOnUiThread { showExtensionInstallConfirmation(req) }
         }
 
         app.extensionManager.onOpenExtensionPopup = { popupSession ->
             runOnUiThread {
+                val existing = supportFragmentManager.findFragmentByTag(ExtensionPopupDialog.TAG)
+                    as? ExtensionPopupDialog
+                existing?.dismissAllowingStateLoss()
                 val dialog = ExtensionPopupDialog()
                 dialog.attachPopupSession(popupSession)
                 dialog.show(supportFragmentManager, ExtensionPopupDialog.TAG)
+            }
+        }
+
+        app.extensionManager.onPopupFallbackNotice = { msg ->
+            runOnUiThread {
+                Snackbar.make(binding.rootContainer, msg, Snackbar.LENGTH_SHORT)
+                    .setAnchorView(binding.bottomBarContainer)
+                    .show()
             }
         }
 
@@ -960,6 +986,8 @@ class MainActivity : AppCompatActivity(),
         val session = app.tabManager.ensureLiveSession(tab, loadIfFresh = true)
         app.extensionManager.attachToSession(session)
         app.userscriptEngine.attachToSession(session)
+        app.tabManager.syncWebExtensionActiveTab(session)
+        app.extensionManager.onActiveSessionChanged(session)
 
         if (binding.geckoView.session !== session) {
             applyCanvasCoverColor()

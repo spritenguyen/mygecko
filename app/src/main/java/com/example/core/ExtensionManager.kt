@@ -1,5 +1,7 @@
 package com.example.core
 
+import android.os.Handler
+import android.os.Looper
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -9,6 +11,7 @@ import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.WebExtension
 import org.mozilla.geckoview.WebExtensionController
+import java.util.WeakHashMap
 
 sealed class UBlockStatus {
     data object Checking : UBlockStatus()
@@ -36,8 +39,9 @@ data class ExtensionInstallPromptRequest(
  * - Installs directly from official Mozilla AMO URL so filters & builds stay self-updating
  * - Security-hardened PromptDelegate: NEVER auto-approves unknown extensions;
  *   only auto-approves explicit user-triggered uBlock Origin install AFTER verifying ID + signature
- * - Auto-enables Private Browsing support and USER enable state
- * - Connects ActionDelegate (popup dialog) and TabDelegate (opening uBlock Dashboard in a new tab)
+ * - Retroactively attaches ActionDelegate & SessionTabDelegate to all open GeckoSessions once loaded
+ * - Merges default BrowserAction + per-session BrowserAction (defaultAction.withOverride(sessionAction))
+ * - Ensures setTabActive(activeSession, true) before triggering action.click() so uBlock popup binds to the current site
  */
 class ExtensionManager(
     private val runtimeProvider: GeckoRuntimeProvider
@@ -46,8 +50,10 @@ class ExtensionManager(
         const val UBLOCK_ID = "uBlock0@raymondhill.net"
         const val UBLOCK_AMO_URL =
             "https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi"
+        private const val POPUP_TIMEOUT_FALLBACK_MS = 700L
     }
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val _status = MutableStateFlow<UBlockStatus>(UBlockStatus.Checking)
     val status: StateFlow<UBlockStatus> = _status.asStateFlow()
 
@@ -55,16 +61,24 @@ class ExtensionManager(
     private var uBlockExtension: WebExtension? = null
 
     @Volatile
-    private var activeBrowserAction: WebExtension.Action? = null
+    private var defaultBrowserAction: WebExtension.Action? = null
+
+    private val sessionBrowserActions = WeakHashMap<GeckoSession, WebExtension.Action>()
+
+    @Volatile
+    private var currentActiveSession: GeckoSession? = null
 
     @Volatile
     private var pendingUserUblockInstall: Boolean = false
 
     private var promptDelegateInstalled = false
+    private var pendingPopupFallbackRunnable: Runnable? = null
 
+    var liveSessionsProvider: (() -> List<GeckoSession>)? = null
     var onRequestInstallConfirmation: ((ExtensionInstallPromptRequest) -> Unit)? = null
     var onOpenExtensionPopup: ((GeckoSession) -> Unit)? = null
     var onOpenExtensionTab: ((String?) -> GeckoSession)? = null
+    var onPopupFallbackNotice: ((String) -> Unit)? = null
 
     fun initializeAsync() {
         val runtime = runtimeProvider.getOrCreateRuntime()
@@ -78,7 +92,8 @@ class ExtensionManager(
                     configureUBlockExtension(runtime, found)
                 } else {
                     uBlockExtension = null
-                    activeBrowserAction = null
+                    defaultBrowserAction = null
+                    synchronized(sessionBrowserActions) { sessionBrowserActions.clear() }
                     _status.value = UBlockStatus.NotInstalled
                 }
             },
@@ -144,23 +159,57 @@ class ExtensionManager(
     }
 
     /**
-     * Opens the uBlock Origin popup UI via its Browser Action, or starts install if not yet installed.
+     * Keeps ExtensionManager synchronized with the currently visible GeckoSession so
+     * badgeText and browserAction.click() always target the active tab.
      */
-    fun triggerShieldAction() {
+    fun onActiveSessionChanged(session: GeckoSession?) {
+        currentActiveSession = session
+        if (session != null && session.isOpen) {
+            attachToSession(session)
+            runCatching {
+                runtimeProvider.getOrCreateRuntime().webExtensionController.setTabActive(session, true)
+            }
+        }
+        publishStatusForActiveSession()
+    }
+
+    /**
+     * Opens the official uBlock Origin per-site toggle popup via its Browser Action,
+     * or starts installation if not yet installed. Includes a safety fallback so tapping never fails silently.
+     */
+    fun triggerShieldAction(activeSession: GeckoSession? = currentActiveSession) {
         val ext = uBlockExtension
         if (ext == null) {
             installUBlockOrigin()
             return
         }
-        val action = activeBrowserAction
-        if (action != null) {
-            action.click()
-        } else {
-            // Fallback: open uBlock Dashboard directly if browser action is still initializing
-            val optionsUrl = ext.metaData.optionsPageUrl
-            if (!optionsUrl.isNullOrBlank()) {
-                onOpenExtensionTab?.invoke(optionsUrl)
+
+        val targetSession = activeSession ?: currentActiveSession
+        if (targetSession != null && targetSession.isOpen) {
+            currentActiveSession = targetSession
+            attachToSession(targetSession)
+            runCatching {
+                runtimeProvider.getOrCreateRuntime().webExtensionController.setTabActive(targetSession, true)
             }
+        }
+
+        val action = resolveActionForSession(targetSession)
+        if (action != null) {
+            cancelPendingPopupFallback()
+            val fallback = Runnable {
+                pendingPopupFallbackRunnable = null
+                if (!openUBlockPopupFallback(ext)) {
+                    onPopupFallbackNotice?.invoke("Không thể mở popup uBlock trên trang nội bộ này")
+                }
+            }
+            pendingPopupFallbackRunnable = fallback
+            mainHandler.postDelayed(fallback, POPUP_TIMEOUT_FALLBACK_MS)
+            runCatching { action.click() }.onFailure {
+                cancelPendingPopupFallback()
+                openUBlockDashboard()
+            }
+        } else {
+            openUBlockDashboard()
         }
     }
 
@@ -171,14 +220,65 @@ class ExtensionManager(
             onOpenExtensionTab?.invoke(optionsUrl)
             return true
         }
-        activeBrowserAction?.click()
-        return activeBrowserAction != null
+        val baseUrl = ext.metaData.baseUrl
+        if (!baseUrl.isNullOrBlank()) {
+            onOpenExtensionTab?.invoke("${baseUrl.trimEnd('/')}/dashboard.html")
+            return true
+        }
+        return false
     }
 
     fun attachToSession(session: GeckoSession) {
         val ext = uBlockExtension ?: return
+        if (!session.isOpen) return
         session.webExtensionController.setActionDelegate(ext, createActionDelegate())
         session.webExtensionController.setTabDelegate(ext, createSessionTabDelegate())
+    }
+
+    private fun openUBlockPopupFallback(ext: WebExtension): Boolean {
+        val baseUrl = ext.metaData.baseUrl
+        if (!baseUrl.isNullOrBlank()) {
+            val popupUrl = "${baseUrl.trimEnd('/')}/popup-fenix.html"
+            val runtime = runtimeProvider.getOrCreateRuntime()
+            val popupSession = GeckoSession()
+            popupSession.open(runtime)
+            popupSession.webExtensionController.setTabDelegate(ext, createSessionTabDelegate())
+            onOpenExtensionPopup?.invoke(popupSession)
+            popupSession.loadUri(popupUrl)
+            return true
+        }
+        return openUBlockDashboard()
+    }
+
+    private fun cancelPendingPopupFallback() {
+        pendingPopupFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingPopupFallbackRunnable = null
+    }
+
+    private fun resolveActionForSession(session: GeckoSession?): WebExtension.Action? {
+        val base = defaultBrowserAction
+        val perTab = if (session != null) {
+            synchronized(sessionBrowserActions) { sessionBrowserActions[session] }
+        } else {
+            null
+        }
+        return when {
+            base != null && perTab != null -> perTab.withDefault(base)
+            perTab != null -> perTab
+            else -> base
+        }
+    }
+
+    private fun publishStatusForActiveSession() {
+        val ext = uBlockExtension ?: return
+        val resolved = resolveActionForSession(currentActiveSession)
+        val current = _status.value
+        val version = (current as? UBlockStatus.Installed)?.version ?: ext.metaData.version
+        _status.value = UBlockStatus.Installed(
+            version = version,
+            badgeText = resolved?.badgeText.orEmpty(),
+            enabled = resolved?.enabled ?: ext.metaData.enabled
+        )
     }
 
     private fun installPromptDelegateIfNeeded(runtime: GeckoRuntime) {
@@ -238,8 +338,7 @@ class ExtensionManager(
 
     private fun configureUBlockExtension(runtime: GeckoRuntime, extension: WebExtension) {
         uBlockExtension = extension
-        extension.setActionDelegate(createActionDelegate())
-        extension.tabDelegate = createExtensionTabDelegate()
+        bindExtensionDelegatesAndSessions(runtime, extension)
 
         val controller = runtime.webExtensionController
         controller.setAllowedInPrivateBrowsing(extension, true).accept(
@@ -250,29 +349,43 @@ class ExtensionManager(
                     { enabledExt ->
                         val finalExt = enabledExt ?: target
                         uBlockExtension = finalExt
-                        finalExt.setActionDelegate(createActionDelegate())
-                        finalExt.tabDelegate = createExtensionTabDelegate()
-                        _status.value = UBlockStatus.Installed(
-                            version = finalExt.metaData.version,
-                            badgeText = activeBrowserAction?.badgeText.orEmpty(),
-                            enabled = finalExt.metaData.enabled
-                        )
+                        bindExtensionDelegatesAndSessions(runtime, finalExt)
+                        publishStatusForActiveSession()
                     },
                     {
-                        _status.value = UBlockStatus.Installed(
-                            version = target.metaData.version,
-                            enabled = true
-                        )
+                        bindExtensionDelegatesAndSessions(runtime, target)
+                        publishStatusForActiveSession()
                     }
                 )
             },
             {
-                _status.value = UBlockStatus.Installed(
-                    version = extension.metaData.version,
-                    enabled = extension.metaData.enabled
-                )
+                bindExtensionDelegatesAndSessions(runtime, extension)
+                publishStatusForActiveSession()
             }
         )
+    }
+
+    private fun bindExtensionDelegatesAndSessions(runtime: GeckoRuntime, extension: WebExtension) {
+        extension.setActionDelegate(createActionDelegate())
+        extension.tabDelegate = createExtensionTabDelegate()
+
+        // Retroactively attach delegates to all sessions opened before uBlock finished initializing
+        val liveSessions = liveSessionsProvider?.invoke().orEmpty()
+        for (session in liveSessions) {
+            if (session.isOpen) {
+                session.webExtensionController.setActionDelegate(extension, createActionDelegate())
+                session.webExtensionController.setTabDelegate(extension, createSessionTabDelegate())
+            }
+        }
+
+        // Re-assert active tab so uBlock immediately recognizes the foreground tab
+        val active = currentActiveSession?.takeIf { it.isOpen } ?: liveSessions.firstOrNull()
+        if (active != null && active.isOpen) {
+            currentActiveSession = active
+            active.webExtensionController.setActionDelegate(extension, createActionDelegate())
+            active.webExtensionController.setTabDelegate(extension, createSessionTabDelegate())
+            runCatching { runtime.webExtensionController.setTabActive(active, true) }
+        }
     }
 
     private fun createActionDelegate(): WebExtension.ActionDelegate = object : WebExtension.ActionDelegate {
@@ -282,31 +395,33 @@ class ExtensionManager(
             action: WebExtension.Action
         ) {
             if (extension.id != UBLOCK_ID) return
-            activeBrowserAction = action
-            val current = _status.value
-            val version = (current as? UBlockStatus.Installed)?.version ?: extension.metaData.version
-            _status.value = UBlockStatus.Installed(
-                version = version,
-                badgeText = action.badgeText.orEmpty(),
-                enabled = action.enabled ?: true
-            )
+            if (session == null) {
+                defaultBrowserAction = action
+            } else {
+                synchronized(sessionBrowserActions) {
+                    sessionBrowserActions[session] = action
+                }
+            }
+            publishStatusForActiveSession()
         }
 
         override fun onTogglePopup(
             extension: WebExtension,
             action: WebExtension.Action
-        ): GeckoResult<GeckoSession> = openPopupSession()
+        ): GeckoResult<GeckoSession> = openPopupSession(extension)
 
         override fun onOpenPopup(
             extension: WebExtension,
             action: WebExtension.Action
-        ): GeckoResult<GeckoSession> = openPopupSession()
+        ): GeckoResult<GeckoSession> = openPopupSession(extension)
     }
 
-    private fun openPopupSession(): GeckoResult<GeckoSession> {
+    private fun openPopupSession(extension: WebExtension): GeckoResult<GeckoSession> {
+        cancelPendingPopupFallback()
         val runtime = runtimeProvider.getOrCreateRuntime()
         val popupSession = GeckoSession()
         popupSession.open(runtime)
+        popupSession.webExtensionController.setTabDelegate(extension, createSessionTabDelegate())
         onOpenExtensionPopup?.invoke(popupSession)
         return GeckoResult.fromValue(popupSession)
     }

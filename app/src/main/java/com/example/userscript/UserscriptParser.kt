@@ -22,13 +22,14 @@ data class ParsedUserscriptMetadata(
     val noFrames: Boolean,
     val iconUrl: String,
     val updateUrl: String,
-    val downloadUrl: String
+    val downloadUrl: String,
+    val injectInto: String = "auto"
 ) {
     val effectiveGrants: List<String>
         get() = if (grants.isEmpty()) listOf("none") else grants
 
     val isGrantNone: Boolean
-        get() = grants.size == 1 && grants[0].equals("none", ignoreCase = true)
+        get() = grants.isEmpty() || (grants.size == 1 && grants[0].equals("none", ignoreCase = true))
 
     val hasElevatedPermissions: Boolean
         get() = grants.any {
@@ -53,6 +54,25 @@ object UserscriptParser {
     private val RESOURCE_SPLIT_REGEX = Regex("""^(\S+)\s+(\S+.*)$""")
 
     val VALID_RUN_AT = setOf("document-start", "document-body", "document-end", "document-idle")
+    val VALID_INJECT_INTO = setOf("auto", "page", "content")
+
+    fun parseInjectInto(sourceCode: String): String {
+        var inHeader = false
+        for (rawLine in sourceCode.lineSequence()) {
+            val line = rawLine.trimEnd('\r')
+            if (!inHeader) {
+                if (HEADER_START_REGEX.matches(line)) inHeader = true
+                continue
+            }
+            if (HEADER_END_REGEX.matches(line)) break
+            val m = DIRECTIVE_REGEX.matchEntire(line) ?: continue
+            if (m.groupValues[1].trim().equals("inject-into", ignoreCase = true)) {
+                val value = m.groupValues[2].trim().lowercase()
+                if (value in VALID_INJECT_INTO) return value
+            }
+        }
+        return "auto"
+    }
 
     fun hasMetadataHeader(code: String): Boolean {
         var foundStart = false
@@ -88,6 +108,7 @@ object UserscriptParser {
         var description = ""
         var localizedDescription = ""
         var runAt = "document-idle"
+        var injectInto = "auto"
         var noFrames = false
         var iconUrl = ""
         var updateUrl = ""
@@ -147,6 +168,10 @@ object UserscriptParser {
                     val normalized = value.lowercase()
                     if (normalized in VALID_RUN_AT) runAt = normalized
                 }
+                "inject-into" -> {
+                    val normalized = value.lowercase()
+                    if (normalized in VALID_INJECT_INTO) injectInto = normalized
+                }
                 "noframes" -> noFrames = true
                 "icon", "iconurl", "defaulticon", "icon64", "icon64url" -> {
                     if (iconUrl.isBlank() && value.isNotBlank()) iconUrl = value
@@ -181,7 +206,8 @@ object UserscriptParser {
             noFrames = noFrames,
             iconUrl = iconUrl,
             updateUrl = updateUrl,
-            downloadUrl = downloadUrl.ifBlank { sourceUrl }
+            downloadUrl = downloadUrl.ifBlank { sourceUrl },
+            injectInto = injectInto
         )
     }
 

@@ -172,4 +172,14 @@
     <string name="cd_video_lock">Khóa cảm ứng màn hình</string>
     <string name="cd_video_mute">Tắt hoặc bật tiếng</string>
     <string name="video_pip_unavailable">Thiết bị không hỗ trợ chế độ Hình trong hình (PiP)</string>
+
+    <!-- Userscript Runtime Diagnostics & Logs -->
+    <string name="userscript_log_dialog_title">Nhật ký • %1$s</string>
+    <string name="userscript_log_copy">Sao chép log</string>
+    <string name="userscript_log_copied">Đã sao chép nhật ký vào bộ nhớ tạm</string>
+    <string name="userscript_log_clear">Xóa log</string>
+    <string name="userscript_log_cleared">Đã xóa nhật ký</string>
+    <string name="userscript_menu_view_log">Xem nhật ký thực thi (Log)</string>
+    <string name="menu_userscripts_status_error_format">Userscripts (%1$d chạy, %2$d lỗi)</string>
+    <string name="menu_userscripts_page_status_header">Trạng thái Userscript trên trang này (chạm để xem log)</string>
 </resources>

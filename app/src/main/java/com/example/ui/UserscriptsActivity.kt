@@ -23,12 +23,15 @@ import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
+import androidx.core.content.ContextCompat
 import com.example.BrowserApplication
 import com.example.R
 import com.example.data.db.UserscriptEntity
 import com.example.databinding.ActivityUserscriptsBinding
 import com.example.databinding.ItemUserscriptBinding
+import com.example.userscript.ActivePageScript
 import com.example.userscript.ScriptInstallResult
+import com.example.userscript.ScriptRunStatus
 import com.example.userscript.UserscriptParser
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
@@ -81,6 +84,7 @@ class UserscriptsActivity : AppCompatActivity() {
         }
 
         adapter = UserscriptAdapter(
+            worldLabelProvider = { world -> app.userscriptEngine.formatWorldLabel(world) },
             onToggle = { script, enabled ->
                 lifecycleScope.launch {
                     app.userscriptEngine.repository.setEnabled(script.id, enabled)
@@ -88,6 +92,9 @@ class UserscriptsActivity : AppCompatActivity() {
             },
             onOpenEditor = { script ->
                 openEditor(script.id)
+            },
+            onOpenLogs = { script ->
+                openLogs(script)
             },
             onMoreClick = { anchor, script ->
                 showScriptMenu(anchor, script)
@@ -118,8 +125,23 @@ class UserscriptsActivity : AppCompatActivity() {
                         binding.rvUserscripts.visibility = if (isEmpty) View.GONE else View.VISIBLE
                     }
                 }
+                launch {
+                    app.userscriptEngine.latestStatusByScriptId.collect { statusMap ->
+                        adapter.updateRuntimeStatuses(statusMap)
+                    }
+                }
             }
         }
+    }
+
+    private fun openLogs(script: UserscriptEntity) {
+        UserscriptLogDialog.show(
+            context = this,
+            scriptId = script.id,
+            scriptName = script.name,
+            engine = app.userscriptEngine,
+            onOpenEditor = { openEditor(script.id) }
+        )
     }
 
     private fun openEditor(scriptId: Long) {
@@ -229,12 +251,14 @@ class UserscriptsActivity : AppCompatActivity() {
     private fun showScriptMenu(anchor: View, script: UserscriptEntity) {
         val popup = PopupMenu(this, anchor)
         popup.menu.add(0, 1, 0, R.string.userscript_menu_edit)
-        popup.menu.add(0, 2, 1, R.string.userscript_menu_update)
-        popup.menu.add(0, 3, 2, R.string.userscript_menu_clear_storage)
-        popup.menu.add(0, 4, 3, R.string.userscript_menu_delete)
+        popup.menu.add(0, 5, 1, R.string.userscript_menu_view_log)
+        popup.menu.add(0, 2, 2, R.string.userscript_menu_update)
+        popup.menu.add(0, 3, 3, R.string.userscript_menu_clear_storage)
+        popup.menu.add(0, 4, 4, R.string.userscript_menu_delete)
         popup.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 1 -> openEditor(script.id)
+                5 -> openLogs(script)
                 2 -> {
                     Toast.makeText(this, R.string.userscript_fetching, Toast.LENGTH_SHORT).show()
                     lifecycleScope.launch {
@@ -294,10 +318,19 @@ class UserscriptsActivity : AppCompatActivity() {
     }
 
     private class UserscriptAdapter(
+        private val worldLabelProvider: (String) -> String,
         private val onToggle: (UserscriptEntity, Boolean) -> Unit,
         private val onOpenEditor: (UserscriptEntity) -> Unit,
+        private val onOpenLogs: (UserscriptEntity) -> Unit,
         private val onMoreClick: (View, UserscriptEntity) -> Unit
     ) : ListAdapter<UserscriptEntity, UserscriptAdapter.ViewHolder>(DIFF) {
+
+        private var runtimeStatuses: Map<Long, ActivePageScript> = emptyMap()
+
+        fun updateRuntimeStatuses(statuses: Map<Long, ActivePageScript>) {
+            runtimeStatuses = statuses
+            notifyDataSetChanged()
+        }
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ViewHolder {
             val binding = ItemUserscriptBinding.inflate(LayoutInflater.from(parent.context), parent, false)
@@ -324,6 +357,38 @@ class UserscriptsActivity : AppCompatActivity() {
                 }
                 b.tvScriptScope.text = scopeSummary
                 b.tvScriptRunAt.text = item.runAt
+
+                val runtime = runtimeStatuses[item.id]
+                if (runtime != null) {
+                    val ctx = b.root.context
+                    b.tvScriptRuntimeStatus.visibility = View.VISIBLE
+                    when (runtime.status) {
+                        ScriptRunStatus.RUNNING -> {
+                            b.tvScriptRuntimeStatus.setTextColor(
+                                ContextCompat.getColor(ctx, R.color.accent_shield_active)
+                            )
+                            b.tvScriptRuntimeStatus.text =
+                                "● Đang chạy (${worldLabelProvider(runtime.world)}) • Chạm xem log"
+                        }
+                        ScriptRunStatus.ERROR -> {
+                            b.tvScriptRuntimeStatus.setTextColor(
+                                ContextCompat.getColor(ctx, R.color.accent_danger)
+                            )
+                            b.tvScriptRuntimeStatus.text =
+                                "● Lỗi: ${runtime.lastError.ifBlank { "Chạm xem chi tiết" }}"
+                        }
+                        ScriptRunStatus.MATCHED -> {
+                            b.tvScriptRuntimeStatus.setTextColor(
+                                ContextCompat.getColor(ctx, R.color.text_secondary)
+                            )
+                            b.tvScriptRuntimeStatus.text = "○ Đã khớp URL • Chạm xem log"
+                        }
+                    }
+                    b.tvScriptRuntimeStatus.setOnClickListener { onOpenLogs(item) }
+                } else {
+                    b.tvScriptRuntimeStatus.visibility = View.GONE
+                    b.tvScriptRuntimeStatus.setOnClickListener(null)
+                }
 
                 b.switchScriptEnabled.setOnCheckedChangeListener(null)
                 b.switchScriptEnabled.isChecked = item.enabled

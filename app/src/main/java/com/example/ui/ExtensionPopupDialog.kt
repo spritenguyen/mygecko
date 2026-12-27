@@ -16,7 +16,7 @@ import org.mozilla.geckoview.GeckoSession
 
 /**
  * Displays the live uBlock Origin WebExtension popup UI inside a secondary GeckoView,
- * allowing 1-tap site whitelisting, element picking, and opening the full Dashboard.
+ * allowing 1-tap site whitelisting (power button), element picking, and opening the full Dashboard.
  */
 class ExtensionPopupDialog : BottomSheetDialogFragment() {
 
@@ -27,6 +27,15 @@ class ExtensionPopupDialog : BottomSheetDialogFragment() {
 
     fun attachPopupSession(session: GeckoSession) {
         popupSession = session
+        session.contentDelegate = object : GeckoSession.ContentDelegate {
+            override fun onCloseRequest(session: GeckoSession) {
+                activity?.runOnUiThread {
+                    if (isAdded && !isStateSaved) {
+                        dismissAllowingStateLoss()
+                    }
+                }
+            }
+        }
         _binding?.extensionGeckoView?.let { gv ->
             gv.coverUntilFirstPaint(ContextCompat.getColor(requireContext(), R.color.bg_sheet))
             gv.setSession(session)
@@ -56,11 +65,11 @@ class ExtensionPopupDialog : BottomSheetDialogFragment() {
         binding.btnOpenUblockDashboard.setOnClickListener {
             val app = requireActivity().application as BrowserApplication
             app.extensionManager.openUBlockDashboard()
-            dismiss()
+            dismissAllowingStateLoss()
         }
 
         binding.btnCloseExtensionPopup.setOnClickListener {
-            dismiss()
+            dismissAllowingStateLoss()
         }
     }
 

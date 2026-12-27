@@ -55,10 +55,26 @@ class TabManager(
     var onAllPrivateTabsClosed: (() -> Unit)? = null
 
     private var restoredFromDb = false
+    private var activeWebExtensionSession: GeckoSession? = null
 
     fun getActiveTab(): BrowserTab? = _state.value.activeTab
 
     fun getTabById(id: String): BrowserTab? = _state.value.tabs.firstOrNull { it.id == id }
+
+    fun getLiveSessions(): List<GeckoSession> =
+        _state.value.tabs.mapNotNull { tab -> tab.session?.takeIf { it.isOpen } }
+
+    fun syncWebExtensionActiveTab(session: GeckoSession?) {
+        val controller = runtimeProvider.getOrCreateRuntime().webExtensionController
+        val prev = activeWebExtensionSession
+        if (prev != null && prev !== session && prev.isOpen) {
+            runCatching { controller.setTabActive(prev, false) }
+        }
+        activeWebExtensionSession = session
+        if (session != null && session.isOpen) {
+            runCatching { controller.setTabActive(session, true) }
+        }
+    }
 
     /**
      * Ensures at least one active tab exists synchronously for first-frame rendering.
@@ -117,10 +133,14 @@ class TabManager(
                 val oldSession = currentActive?.session
                 _state.value = TabManagerState(tabs = restoredTabs, activeTabId = targetId)
                 scope.launch(Dispatchers.Main) {
-                    oldSession?.close()
+                    if (oldSession != null) {
+                        clearWebExtensionActiveFlag(oldSession)
+                        oldSession.close()
+                    }
                     val selected = getTabById(targetId)
                     if (selected != null) {
-                        ensureLiveSession(selected)
+                        val live = ensureLiveSession(selected)
+                        applyActivePriority(live)
                         onActiveTabReady(selected)
                     }
                 }
@@ -197,6 +217,7 @@ class TabManager(
         val wasPrivate = target.isPrivate
 
         target.session?.let {
+            clearWebExtensionActiveFlag(it)
             it.setActive(false)
             it.close()
         }
@@ -235,6 +256,7 @@ class TabManager(
 
         privates.forEach { tab ->
             tab.session?.let {
+                clearWebExtensionActiveFlag(it)
                 it.setActive(false)
                 it.close()
             }
@@ -385,6 +407,7 @@ class TabManager(
 
     private fun hibernateTab(tab: BrowserTab) {
         val liveSession = tab.session ?: return
+        clearWebExtensionActiveFlag(liveSession)
         liveSession.setActive(false)
         liveSession.setPriorityHint(GeckoSession.PRIORITY_DEFAULT)
         liveSession.close()
@@ -404,11 +427,24 @@ class TabManager(
     private fun applyActivePriority(session: GeckoSession) {
         session.setActive(true)
         session.setPriorityHint(GeckoSession.PRIORITY_HIGH)
+        syncWebExtensionActiveTab(session)
     }
 
     private fun applyBackgroundPriority(session: GeckoSession) {
+        clearWebExtensionActiveFlag(session)
         session.setActive(false)
         session.setPriorityHint(GeckoSession.PRIORITY_DEFAULT)
+    }
+
+    private fun clearWebExtensionActiveFlag(session: GeckoSession) {
+        if (session.isOpen) {
+            runCatching {
+                runtimeProvider.getOrCreateRuntime().webExtensionController.setTabActive(session, false)
+            }
+        }
+        if (activeWebExtensionSession === session) {
+            activeWebExtensionSession = null
+        }
     }
 
     private fun updateTabInList(tabId: String, transform: (BrowserTab) -> BrowserTab) {
