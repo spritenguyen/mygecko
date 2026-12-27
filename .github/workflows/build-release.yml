@@ -128,6 +128,7 @@ jobs:
             echo "  1. KEYSTORE_BASE64   (nội dung Base64 của my-upload-key.jks với alias 'upload')"
             echo "  2. KEYSTORE_PASSWORD (mật khẩu keystore)"
             echo "  3. KEY_PASSWORD      (mật khẩu khóa alias 'upload')"
+            echo "Mẹo: Nếu chưa có khóa, chạy workflow 'Generate Release Keystore (1-Click)' trong tab Actions để tạo tự động không cần cài Java."
             exit 1
           fi
 

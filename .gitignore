@@ -19,3 +19,10 @@ debug.keystore
 .android-preview/
 DEV_PROGRESS.md
 *.local.md
+
+# Release signing keystore & generated secret files (NEVER commit)
+*.jks
+my-upload-key*
+KEYSTORE_BASE64.txt
+SETUP_INFO.txt
+
