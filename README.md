@@ -18,9 +18,8 @@
 Dự án đi kèm sẵn 2 GitHub Actions workflow chạy hoàn toàn miễn phí trên GitHub (không cần cài thêm ứng dụng bên thứ ba):
 
 1. **`Build & Release NDB Browser APK` (`.github/workflows/build-release.yml`):**
-   - Tự động build APK mỗi khi **push lên `main`**, **mở Pull Request**, **tạo tag `v*`**, hoặc **bấm chạy tay (`Run workflow`)**.
-   - Luôn đính kèm file `.apk` trong mục **Actions → Chọn lượt chạy → Artifacts** để tải về cài trực tiếp (khi chưa nạp Release Secrets, runner tự tạo `debug.keystore` bằng `keytool` để build APK Debug cài được ngay).
-   - Khi tạo tag `v*` hoặc bấm chạy tay tích chọn **Publish APK to GitHub Releases**, APK được tự động đăng lên **GitHub Releases**.
+   - Tự động build và **đăng thẳng file `.apk` lên mục GitHub Releases** mỗi khi **push/merge lên `main`**, **tạo tag `v*`**, hoặc **bấm chạy tay (`Run workflow`)** với tag tăng dần dạng `v1.0.0-b<số_build>` và `versionCode` tự tăng.
+   - Đồng thời lưu bản sao `.apk` ở mục **Actions → Artifacts** (riêng Pull Request chưa merge chỉ chạy kiểm tra build, không tạo Release sớm).
 2. **`Auto-Update GeckoView` (`.github/workflows/update-geckoview.yml`):**
    - Tự động chạy **hằng ngày lúc 02:00 UTC (09:00 giờ VN)** (hoặc bấm chạy tay bất cứ lúc nào).
    - Kiểm tra phiên bản GeckoView Stable mới nhất trên Mozilla Maven, tự nâng phiên bản trong `gradle/libs.versions.toml`, tự tăng `versionCode`/`versionName`, **biên dịch kiểm chứng trước**, rồi tự tạo **Pull Request** gắn nhãn `security-update`.
@@ -30,8 +29,8 @@ Vào **Repository → Settings → Actions → General → Workflow permissions*
 - Chọn **Read and write permissions**
 - Tích chọn **Allow GitHub Actions to create and approve pull requests** → bấm **Save**
 
-### Bước 2: (Khuyên dùng) Tạo Keystore ký APK Release cho máy Samsung
-Nếu muốn APK Release `arm64-v8a` nhỏ gọn (~55–65MB) và bật R8 tối ưu:
+### Bước 2: (Khuyên dùng) Tạo Keystore cố định để Obtainium cập nhật đè mượt mà
+Nếu muốn APK Release `arm64-v8a` nhỏ gọn (~55–65MB), bật R8 tối ưu và cài đè giữ nguyên dữ liệu mỗi khi Obtainium cập nhật:
 ```bash
 keytool -genkey -v -keystore my-upload-key.jks \
   -keyalg RSA -keysize 2048 -validity 10000 \
@@ -46,12 +45,11 @@ Vào **Repository → Settings → Secrets and variables → Actions** và thêm
 - `KEYSTORE_PASSWORD`: Mật khẩu keystore
 - `KEY_PASSWORD`: Mật khẩu key alias `upload`
 
-*(Nếu chưa nạp 3 Secrets này, GitHub Actions sẽ tự tạo `debug.keystore` tạm bằng `keytool` để build APK Debug cài đặt bình thường).*
+*(Nếu chưa nạp 3 Secrets này, GitHub Actions vẫn tự tạo `debug.keystore` tạm và đăng APK lên Releases để tải về dùng thử ngay; tuy nhiên bản cài sau sẽ cần gỡ bản cũ do chữ ký tạm thay đổi).*
 
 ### Bước 3: Tự động cập nhật trên Samsung bằng Obtainium
-1. Khi GitHub mở PR nâng cấp GeckoView mới (đã có tích xanh biên dịch thành công), bấm **Merge pull request**.
-2. Vào **Actions → Build & Release NDB Browser APK → Run workflow**, tích chọn **Publish APK to GitHub Releases** (hoặc đẩy tag `git tag v1.0.1 && git push origin v1.0.1`).
-3. Cài **Obtainium** (GitHub/F-Droid) trên máy Samsung, dán link repo GitHub của dự án → Obtainium sẽ tự báo cập nhật và cài đè giữ nguyên toàn bộ dấu trang, cài đặt và bộ lọc uBlock Origin.
+1. Cài **Obtainium** (GitHub/F-Droid) trên điện thoại và dán link repo GitHub của dự án.
+2. Mỗi khi GitHub mở PR nâng cấp GeckoView mới (đã có tích xanh biên dịch thành công), bạn chỉ cần bấm **Merge pull request** — GitHub sẽ tự build và phát hành bản Release mới ngay, Obtainium sẽ tự báo cập nhật về máy.
 
 ### Bật bộ lọc tiếng Việt trong uBlock Origin
 1. Bấm biểu tượng **Khiên** trên thanh địa chỉ → bấm **Bảng điều khiển (Dashboard)**.

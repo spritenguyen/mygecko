@@ -8,6 +8,7 @@ plugins {
 }
 
 val universalApk = (project.findProperty("universalApk") as? String)?.toBoolean() ?: false
+val ciVersionCode = (project.findProperty("buildVersionCode") as? String)?.toIntOrNull()
 
 android {
   namespace = "com.example"
@@ -18,6 +19,9 @@ android {
     minSdk = 26
     targetSdk = 37
     versionCode = 1
+    if (ciVersionCode != null && ciVersionCode > (versionCode ?: 0)) {
+      versionCode = ciVersionCode
+    }
     versionName = "1.0.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

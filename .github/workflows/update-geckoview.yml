@@ -85,7 +85,5 @@ jobs:
             - **Kiểm tra biên dịch:** Đã biên dịch thành công `./gradlew assembleDebug` với phiên bản GeckoView mới.
 
             ### Bước tiếp theo sau khi Merge
-            1. Bấm **Merge pull request** để đưa bản vá lên nhánh `main` (GitHub sẽ tự build APK mới trong mục **Actions → Artifacts**).
-            2. Để phát hành lên **GitHub Releases** cho **Obtainium** tự cập nhật trên điện thoại:
-               - Tạo tag `v${{ steps.geckoview.outputs.new_version_name }}`, **hoặc**
-               - Vào **Actions → Build & Release NDB Browser APK → Run workflow** và tích chọn **Publish APK to GitHub Releases**.
+            1. Bấm **Merge pull request** để đưa bản vá lên nhánh `main`.
+            2. GitHub Actions sẽ tự động build APK mới và phát hành trực tiếp lên mục **Releases** với tag tăng dần để tải về hoặc để **Obtainium** tự báo cập nhật trên điện thoại.

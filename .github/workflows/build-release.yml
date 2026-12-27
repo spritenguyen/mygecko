@@ -19,7 +19,7 @@ on:
       create_release:
         description: "Publish APK to GitHub Releases (for Obtainium auto-updates)"
         required: false
-        default: false
+        default: true
         type: boolean
 
 permissions:
@@ -27,7 +27,7 @@ permissions:
 
 concurrency:
   group: build-apk-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.ref != 'refs/heads/main' }}
 
 jobs:
   build:
@@ -48,11 +48,26 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x gradlew
 
-      - name: Extract app version name
+      - name: Compute release tag and incrementing versionCode
         id: app_meta
         run: |
           VERSION_NAME=$(grep -Eo 'versionName\s*=\s*"[^"]+"' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)"/\1/')
-          echo "version_name=${VERSION_NAME:-1.0.0}" >> "$GITHUB_OUTPUT"
+          VERSION_NAME="${VERSION_NAME:-1.0.0}"
+          BASE_VC=$(grep -Eo 'versionCode\s*=\s*[0-9]+' app/build.gradle.kts | head -n1 | grep -Eo '[0-9]+')
+          BASE_VC="${BASE_VC:-1}"
+          GECKO_VER=$(grep -Eo '^geckoview\s*=\s*"[^"]+"' gradle/libs.versions.toml | head -n1 | sed -E 's/.*"([^"]+)"/\1/')
+          BUILD_VC=$((BASE_VC + GITHUB_RUN_NUMBER))
+
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG_NAME="${GITHUB_REF#refs/tags/}"
+          else
+            TAG_NAME="v${VERSION_NAME}-b${GITHUB_RUN_NUMBER}"
+          fi
+
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "build_version_code=${BUILD_VC}" >> "$GITHUB_OUTPUT"
+          echo "geckoview_version=${GECKO_VER:-unknown}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
 
       - name: Check release signing secrets availability
         id: signing_check
@@ -101,14 +116,14 @@ jobs:
         run: |
           mkdir -p dist-apk
           if [ "${{ inputs.universal_apk }}" = "true" ]; then
-            ./gradlew assembleRelease -PuniversalApk=true --no-daemon
+            ./gradlew assembleRelease -PuniversalApk=true -PbuildVersionCode=${{ steps.app_meta.outputs.build_version_code }} --no-daemon
             ABI_TAG="universal"
           else
-            ./gradlew assembleRelease --no-daemon
+            ./gradlew assembleRelease -PbuildVersionCode=${{ steps.app_meta.outputs.build_version_code }} --no-daemon
             ABI_TAG="arm64-v8a"
           fi
           APK_SRC=$(find app/build/outputs/apk/release -name "*.apk" | head -n1)
-          APK_NAME="NDB-Browser-v${{ steps.app_meta.outputs.version_name }}-${ABI_TAG}-release.apk"
+          APK_NAME="NDB-Browser-${{ steps.app_meta.outputs.tag_name }}-${ABI_TAG}-release.apk"
           cp "$APK_SRC" "dist-apk/${APK_NAME}"
           echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
           echo "build_variant=release-${ABI_TAG}" >> "$GITHUB_OUTPUT"
@@ -118,9 +133,9 @@ jobs:
         if: steps.signing_check.outputs.can_sign_release != 'true'
         run: |
           mkdir -p dist-apk
-          ./gradlew assembleDebug --no-daemon
+          ./gradlew assembleDebug -PbuildVersionCode=${{ steps.app_meta.outputs.build_version_code }} --no-daemon
           APK_SRC=$(find app/build/outputs/apk/debug -name "*.apk" | head -n1)
-          APK_NAME="NDB-Browser-v${{ steps.app_meta.outputs.version_name }}-universal-debug.apk"
+          APK_NAME="NDB-Browser-${{ steps.app_meta.outputs.tag_name }}-universal-debug.apk"
           cp "$APK_SRC" "dist-apk/${APK_NAME}"
           echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
           echo "build_variant=debug-universal" >> "$GITHUB_OUTPUT"
@@ -132,26 +147,35 @@ jobs:
       - name: Upload APK as downloadable GitHub Actions Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NDB-Browser-${{ steps.build_release.outputs.build_variant || steps.build_debug.outputs.build_variant }}-v${{ steps.app_meta.outputs.version_name }}
+          name: NDB-Browser-${{ steps.build_release.outputs.build_variant || steps.build_debug.outputs.build_variant }}-${{ steps.app_meta.outputs.tag_name }}
           path: dist-apk/*.apk
           retention-days: 14
 
-      - name: Determine Release Tag
-        id: release_meta
-        if: (startsWith(github.ref, 'refs/tags/v') || inputs.create_release == true) && github.event_name != 'pull_request'
+      - name: Prepare Release Notes
+        id: release_notes
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || inputs.create_release == true)
         run: |
-          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            TAG_NAME="${GITHUB_REF#refs/tags/}"
-          else
-            TAG_NAME="v${{ steps.app_meta.outputs.version_name }}"
+          cat <<EOF > release_body.md
+          ### NDB Browser ${{ steps.app_meta.outputs.tag_name }}
+          - **GeckoView:** \`${{ steps.app_meta.outputs.geckoview_version }}\`
+          - **Version Code:** \`${{ steps.app_meta.outputs.build_version_code }}\`
+          - **Bản dựng:** \`${{ steps.build_release.outputs.build_variant || steps.build_debug.outputs.build_variant }}\`
+          EOF
+          if [ "${{ steps.signing_check.outputs.can_sign_release }}" != "true" ]; then
+            cat <<EOF >> release_body.md
+
+          > **Lưu ý cài đè trên Obtainium:** Bản dựng này dùng khóa Debug tạo tạm vì chưa cấu hình 3 GitHub Secrets (\`KEYSTORE_BASE64\`, \`KEYSTORE_PASSWORD\`, \`KEY_PASSWORD\`). Để Obtainium cập nhật đè giữ nguyên dữ liệu cho các bản sau, hãy nạp keystore cố định theo hướng dẫn trong README.
+          EOF
           fi
-          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
 
       - name: Publish APK to GitHub Releases
-        if: (startsWith(github.ref, 'refs/tags/v') || inputs.create_release == true) && github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || inputs.create_release == true)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.release_meta.outputs.tag_name }}
+          tag_name: ${{ steps.app_meta.outputs.tag_name }}
+          name: NDB Browser ${{ steps.app_meta.outputs.tag_name }}
+          body_path: release_body.md
           generate_release_notes: true
+          make_latest: true
           files: |
             dist-apk/*.apk
