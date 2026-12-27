@@ -1,0 +1,1104 @@
+package com.example
+
+import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import android.net.Uri
+import android.os.Bundle
+import android.text.Editable
+import android.text.TextWatcher
+import android.view.KeyEvent
+import android.view.View
+import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import com.example.core.BrowserTab
+import com.example.core.ExtensionInstallPromptRequest
+import com.example.core.TabManager
+import com.example.core.UBlockStatus
+import com.example.data.BrowserSettings
+import com.example.databinding.ActivityMainBinding
+import com.example.security.DownloadHelper
+import com.example.security.DownloadResult
+import com.example.security.UrlSecurityHelper
+import com.example.ui.BookmarksActivity
+import com.example.ui.BrowserPromptDelegate
+import com.example.ui.ExtensionPopupDialog
+import com.example.ui.MainMenuSheet
+import com.example.ui.SettingsActivity
+import com.example.ui.TabSwitcherSheet
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.snackbar.Snackbar
+import kotlinx.coroutines.launch
+import org.mozilla.geckoview.AllowOrDeny
+import org.mozilla.geckoview.GeckoResult
+import org.mozilla.geckoview.GeckoSession
+import org.mozilla.geckoview.WebRequestError
+import org.mozilla.geckoview.WebExtension
+import org.mozilla.geckoview.WebResponse
+import kotlin.math.roundToInt
+
+/**
+ * Main 120Hz One UI GeckoView host activity:
+ * - Zero-flash AMOLED coverUntilFirstPaint()
+ * - Pure GPU translationY + setDynamicToolbarMaxHeight() + setVerticalClipping() (never resizes GeckoView)
+ * - RenderThread scaleX/alpha progress indicator
+ * - Anti-URL-spoofing address bar updated exclusively from NavigationDelegate.onLocationChange
+ * - Zero-leak Private Mode (FLAG_SECURE + no history + memory wipe)
+ * - Fullscreen video with WindowInsetsControllerCompat + landscape orientation management
+ * - Hardened external intent & download confirmation dialogs
+ */
+class MainActivity : AppCompatActivity(),
+    TabSwitcherSheet.Listener,
+    MainMenuSheet.Listener {
+
+    private lateinit var binding: ActivityMainBinding
+    private lateinit var app: BrowserApplication
+
+    private var currentSettings = BrowserSettings()
+    private var attachedTabId: String? = null
+    private var uBlockBannerDismissed = false
+
+    // 120Hz GPU Dynamic Toolbar state
+    private var toolbarHeightPx = 0
+    private var currentToolbarOffsetPx = 0f
+    private var lastScrollY = 0
+    private var isImeVisible = false
+    private var isFullscreen = false
+    private var orientationBeforeFullscreen = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+
+    // Pending SAF file upload callback
+    private var pendingFileCallback: ((List<Uri>) -> Unit)? = null
+
+    private val openSingleDocumentLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        val cb = pendingFileCallback
+        pendingFileCallback = null
+        cb?.invoke(if (uri != null) listOf(uri) else emptyList())
+    }
+
+    private val openMultipleDocumentsLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        val cb = pendingFileCallback
+        pendingFileCallback = null
+        cb?.invoke(uris)
+    }
+
+    private val bookmarksLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK) {
+            val url = result.data?.getStringExtra(BookmarksActivity.EXTRA_SELECTED_URL)
+            if (!url.isNullOrBlank()) {
+                loadUrlInActiveTab(url)
+            }
+        }
+    }
+
+    private val settingsLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK &&
+            result.data?.getBooleanExtra(SettingsActivity.EXTRA_OPEN_UBLOCK_DASHBOARD, false) == true
+        ) {
+            openUBlockDashboardOrInstall()
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
+        super.onCreate(savedInstanceState)
+        app = application as BrowserApplication
+        binding = ActivityMainBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+
+        setupWindowInsets()
+        setupProgressBarPivot()
+        setupBottomBarListeners()
+        setupFindInPageListeners()
+        setupBackNavigation()
+        wireCoreCallbacks()
+
+        // Ensure single active tab immediately for crisp first-frame paint
+        val incomingUrl = extractSafeIntentUrl(intent)
+        val activeTab = app.tabManager.ensureInitialTab(incomingUrl)
+        attachTabToGeckoView(activeTab)
+
+        observeAppFlows()
+
+        // Defer non-critical background work (uBlock check + lazy background tab restore)
+        // until AFTER the first frame draws for instantaneous Cold Start.
+        window.decorView.post {
+            app.extensionManager.initializeAsync()
+            app.tabManager.restoreSavedTabsLazily { restoredActiveTab ->
+                attachTabToGeckoView(restoredActiveTab)
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val incomingUrl = extractSafeIntentUrl(intent)
+        if (!incomingUrl.isNullOrBlank()) {
+            val newTab = app.tabManager.createTab(url = incomingUrl, isPrivate = false, select = true)
+            attachTabToGeckoView(newTab)
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applyCanvasCoverColor()
+    }
+
+    override fun onDestroy() {
+        binding.geckoView.releaseSession()
+        super.onDestroy()
+    }
+
+    // --- Window Insets & 120Hz Dynamic Toolbar ---
+
+    private fun setupWindowInsets() {
+        ViewCompat.setOnApplyWindowInsetsListener(binding.rootContainer) { _, insets ->
+            val sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val imeInsets = insets.getInsets(WindowInsetsCompat.Type.ime())
+            isImeVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
+
+            // Top inset for Find-in-Page bar
+            binding.findInPageBar.translationY = sysBars.top.toFloat()
+
+            // Bottom inset for Bottom Bar (respects both gesture nav bar and IME keyboard)
+            val bottomPadding = maxOf(sysBars.bottom, imeInsets.bottom)
+            binding.bottomBarContainer.setPadding(
+                sysBars.left,
+                0,
+                sysBars.right,
+                bottomPadding
+            )
+
+            if (isImeVisible) {
+                resetToolbarVisible(animate = false)
+            }
+            insets
+        }
+
+        binding.bottomBarContainer.addOnLayoutChangeListener { v, _, top, _, bottom, _, oldTop, _, oldBottom ->
+            val newHeight = bottom - top
+            val oldHeight = oldBottom - oldTop
+            if (newHeight > 0 && newHeight != oldHeight) {
+                toolbarHeightPx = newHeight
+                if (!isFullscreen) {
+                    binding.geckoView.setDynamicToolbarMaxHeight(toolbarHeightPx)
+                    syncVerticalClipping()
+                }
+            }
+        }
+    }
+
+    private fun setupProgressBarPivot() {
+        binding.progressBarView.pivotX = 0f
+        binding.progressBarView.scaleX = 0f
+        binding.progressBarView.alpha = 0f
+    }
+
+    private fun applyToolbarScrollDelta(deltaY: Int) {
+        if (!currentSettings.dynamicToolbar || isImeVisible || isFullscreen || toolbarHeightPx <= 0) {
+            return
+        }
+        val nextOffset = (currentToolbarOffsetPx + deltaY)
+            .coerceIn(0f, toolbarHeightPx.toFloat())
+        if (nextOffset != currentToolbarOffsetPx) {
+            currentToolbarOffsetPx = nextOffset
+            binding.bottomBarContainer.translationY = currentToolbarOffsetPx
+            syncVerticalClipping()
+        }
+    }
+
+    private fun resetToolbarVisible(animate: Boolean = true) {
+        currentToolbarOffsetPx = 0f
+        if (animate) {
+            binding.bottomBarContainer.animate()
+                .translationY(0f)
+                .setDuration(150L)
+                .start()
+        } else {
+            binding.bottomBarContainer.translationY = 0f
+        }
+        syncVerticalClipping()
+    }
+
+    private fun syncVerticalClipping() {
+        if (isFullscreen || toolbarHeightPx <= 0) {
+            binding.geckoView.setVerticalClipping(0)
+            return
+        }
+        val visibleToolbarHeight = (toolbarHeightPx - currentToolbarOffsetPx).roundToInt().coerceAtLeast(0)
+        binding.geckoView.setVerticalClipping(-visibleToolbarHeight)
+    }
+
+    // --- UI Listeners ---
+
+    private fun setupBottomBarListeners() {
+        binding.etUrlBar.setOnEditorActionListener { v, actionId, event ->
+            val isGo = actionId == EditorInfo.IME_ACTION_GO ||
+                actionId == EditorInfo.IME_ACTION_SEARCH ||
+                (event?.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
+            if (isGo) {
+                val input = v.text?.toString().orEmpty()
+                val normalized = UrlSecurityHelper.normalizeInput(input, currentSettings.searchEngine)
+                hideKeyboard()
+                binding.etUrlBar.clearFocus()
+                loadUrlInActiveTab(normalized)
+                true
+            } else {
+                false
+            }
+        }
+
+        binding.etUrlBar.setOnFocusChangeListener { _, hasFocus ->
+            val tab = app.tabManager.getActiveTab() ?: return@setOnFocusChangeListener
+            if (hasFocus) {
+                val raw = tab.url.takeUnless { it == "about:blank" }.orEmpty()
+                binding.etUrlBar.setText(raw)
+                binding.etUrlBar.selectAll()
+            } else {
+                updateAddressBarDisplay(tab)
+            }
+        }
+
+        binding.btnSecurity.setOnClickListener {
+            val tab = app.tabManager.getActiveTab() ?: return@setOnClickListener
+            val host = tab.securityHost.ifBlank { UrlSecurityHelper.extractHost(tab.url) }
+            val msg = when {
+                tab.url.startsWith("moz-extension://") -> "Trang tiện ích mở rộng cục bộ (uBlock Origin)"
+                tab.isSecure -> "Kết nối HTTPS được mã hóa an toàn tới $host"
+                UrlSecurityHelper.isHttpInsecure(tab.url) -> "Cảnh báo: Kết nối HTTP không được mã hóa ($host)"
+                else -> "Trang nội bộ hoặc chưa xác minh chứng chỉ"
+            }
+            Snackbar.make(binding.rootContainer, msg, Snackbar.LENGTH_SHORT)
+                .setAnchorView(binding.bottomBarContainer)
+                .show()
+        }
+
+        binding.btnReloadStop.setOnClickListener {
+            val tab = app.tabManager.getActiveTab() ?: return@setOnClickListener
+            val session = tab.session ?: return@setOnClickListener
+            if (tab.isLoading) session.stop() else session.reload()
+        }
+
+        binding.btnShield.setOnClickListener {
+            app.extensionManager.triggerShieldAction()
+        }
+
+        binding.btnBannerInstall.setOnClickListener {
+            app.extensionManager.installUBlockOrigin()
+        }
+
+        binding.btnBannerDismiss.setOnClickListener {
+            uBlockBannerDismissed = true
+            binding.uBlockBanner.visibility = View.GONE
+        }
+
+        binding.btnBack.setOnClickListener {
+            val tab = app.tabManager.getActiveTab()
+            if (tab?.canGoBack == true) {
+                tab.session?.goBack()
+            }
+        }
+
+        binding.btnForward.setOnClickListener {
+            val tab = app.tabManager.getActiveTab()
+            if (tab?.canGoForward == true) {
+                tab.session?.goForward()
+            }
+        }
+
+        binding.btnQuickNewTab.setOnClickListener {
+            val activeIsPrivate = app.tabManager.getActiveTab()?.isPrivate == true
+            val newTab = app.tabManager.createTab(
+                url = "about:blank",
+                isPrivate = activeIsPrivate,
+                select = true
+            )
+            attachTabToGeckoView(newTab)
+            binding.etUrlBar.requestFocus()
+            showKeyboard(binding.etUrlBar)
+        }
+
+        binding.btnTabSwitcher.setOnClickListener {
+            TabSwitcherSheet().show(supportFragmentManager, TabSwitcherSheet.TAG)
+        }
+
+        binding.btnMenu.setOnClickListener {
+            val tab = app.tabManager.getActiveTab() ?: return@setOnClickListener
+            lifecycleScope.launch {
+                val bookmarked = app.repository.isBookmarked(tab.url)
+                MainMenuSheet.newInstance(
+                    isDesktop = tab.isDesktopMode,
+                    isBookmarked = bookmarked
+                ).show(supportFragmentManager, MainMenuSheet.TAG)
+            }
+        }
+    }
+
+    private fun setupFindInPageListeners() {
+        binding.etFindQuery.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                val query = s?.toString().orEmpty()
+                runFindInPage(query, flags = 0)
+            }
+
+            override fun afterTextChanged(s: Editable?) = Unit
+        })
+
+        binding.btnFindNext.setOnClickListener {
+            runFindInPage(binding.etFindQuery.text?.toString().orEmpty(), flags = 0)
+        }
+
+        binding.btnFindPrev.setOnClickListener {
+            runFindInPage(
+                binding.etFindQuery.text?.toString().orEmpty(),
+                flags = GeckoSession.FINDER_FIND_BACKWARDS
+            )
+        }
+
+        binding.btnFindClose.setOnClickListener {
+            closeFindInPage()
+        }
+    }
+
+    private fun runFindInPage(query: String, flags: Int) {
+        val session = app.tabManager.getActiveTab()?.session ?: return
+        if (query.isBlank()) {
+            session.finder.clear()
+            binding.tvFindCount.text = ""
+            return
+        }
+        session.finder.find(query, flags).accept(
+            { result ->
+                runOnUiThread {
+                    if (result != null && result.total > 0) {
+                        binding.tvFindCount.text = "${result.current}/${result.total}"
+                    } else {
+                        binding.tvFindCount.text = "0/0"
+                    }
+                }
+            },
+            { _ -> }
+        )
+    }
+
+    private fun closeFindInPage() {
+        binding.findInPageBar.visibility = View.GONE
+        binding.etFindQuery.setText("")
+        binding.tvFindCount.text = ""
+        app.tabManager.getActiveTab()?.session?.finder?.clear()
+        hideKeyboard()
+    }
+
+    private fun setupBackNavigation() {
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                when {
+                    isFullscreen -> {
+                        app.tabManager.getActiveTab()?.session?.exitFullScreen()
+                    }
+                    binding.findInPageBar.visibility == View.VISIBLE -> {
+                        closeFindInPage()
+                    }
+                    binding.etUrlBar.hasFocus() -> {
+                        binding.etUrlBar.clearFocus()
+                        hideKeyboard()
+                    }
+                    app.tabManager.getActiveTab()?.canGoBack == true -> {
+                        app.tabManager.getActiveTab()?.session?.goBack()
+                    }
+                    else -> {
+                        moveTaskToBack(true)
+                    }
+                }
+            }
+        })
+    }
+
+    // --- Core Callbacks & Delegates ---
+
+    private fun wireCoreCallbacks() {
+        app.tabManager.sessionBinder = { tab, session ->
+            bindDelegates(tab.id, session)
+        }
+
+        app.tabManager.onAllPrivateTabsClosed = {
+            runOnUiThread {
+                Toast.makeText(this, R.string.msg_private_wiped, Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        app.extensionManager.onRequestInstallConfirmation = { req ->
+            runOnUiThread { showExtensionInstallConfirmation(req) }
+        }
+
+        app.extensionManager.onOpenExtensionPopup = { popupSession ->
+            runOnUiThread {
+                val dialog = ExtensionPopupDialog()
+                dialog.attachPopupSession(popupSession)
+                dialog.show(supportFragmentManager, ExtensionPopupDialog.TAG)
+            }
+        }
+
+        app.extensionManager.onOpenExtensionTab = { url ->
+            val targetUrl = url ?: "about:blank"
+            val newTab = app.tabManager.createTab(
+                url = targetUrl,
+                isPrivate = false,
+                select = true
+            )
+            runOnUiThread { attachTabToGeckoView(newTab) }
+            app.tabManager.ensureLiveSession(newTab, loadIfFresh = false)
+        }
+    }
+
+    private fun bindDelegates(tabId: String, session: GeckoSession) {
+        val promptDelegate = BrowserPromptDelegate(
+            context = this,
+            currentUrlProvider = { app.tabManager.getTabById(tabId)?.url.orEmpty() },
+            onLaunchFilePicker = { mimeTypes, allowMultiple, callback ->
+                pendingFileCallback = callback
+                if (allowMultiple) {
+                    openMultipleDocumentsLauncher.launch(mimeTypes)
+                } else {
+                    openSingleDocumentLauncher.launch(mimeTypes)
+                }
+            }
+        )
+        session.promptDelegate = promptDelegate
+
+        session.navigationDelegate = object : GeckoSession.NavigationDelegate {
+            override fun onLocationChange(
+                session: GeckoSession,
+                url: String?,
+                perms: MutableList<GeckoSession.PermissionDelegate.ContentPermission>,
+                hasUserGesture: Boolean
+            ) {
+                val safeUrl = url.orEmpty()
+                val oldHost = UrlSecurityHelper.extractHost(app.tabManager.getTabById(tabId)?.url)
+                val newHost = UrlSecurityHelper.extractHost(safeUrl)
+                if (oldHost != newHost) {
+                    promptDelegate.resetPageDialogState(oldHost)
+                }
+
+                app.tabManager.updateTabMetadata(tabId) { tab ->
+                    tab.copy(url = safeUrl)
+                }
+
+                val currentTab = app.tabManager.getTabById(tabId)
+                if (currentTab != null && !currentTab.isPrivate && currentSettings.saveHistory) {
+                    lifecycleScope.launch {
+                        app.repository.recordHistory(currentTab.title, safeUrl)
+                    }
+                }
+            }
+
+            override fun onCanGoBack(session: GeckoSession, canGoBack: Boolean) {
+                app.tabManager.updateTabMetadata(tabId) { it.copy(canGoBack = canGoBack) }
+            }
+
+            override fun onCanGoForward(session: GeckoSession, canGoForward: Boolean) {
+                app.tabManager.updateTabMetadata(tabId) { it.copy(canGoForward = canGoForward) }
+            }
+
+            override fun onLoadRequest(
+                session: GeckoSession,
+                request: GeckoSession.NavigationDelegate.LoadRequest
+            ): GeckoResult<AllowOrDeny> {
+                val uri = request.uri
+                if (UrlSecurityHelper.isInternalAllowedUrl(uri)) {
+                    return GeckoResult.fromValue(AllowOrDeny.ALLOW)
+                }
+                if (UrlSecurityHelper.isExternalAppScheme(uri)) {
+                    runOnUiThread { promptExternalAppNavigation(uri) }
+                    return GeckoResult.fromValue(AllowOrDeny.DENY)
+                }
+                // Block dangerous schemes (javascript:, data:, file:, content:)
+                return GeckoResult.fromValue(AllowOrDeny.DENY)
+            }
+
+            override fun onNewSession(session: GeckoSession, uri: String): GeckoResult<GeckoSession> {
+                val parentPrivate = app.tabManager.getTabById(tabId)?.isPrivate == true
+                val newTab = app.tabManager.createTab(
+                    url = uri,
+                    isPrivate = parentPrivate,
+                    select = true
+                )
+                val newSession = app.tabManager.ensureLiveSession(newTab, loadIfFresh = false)
+                runOnUiThread { attachTabToGeckoView(newTab) }
+                return GeckoResult.fromValue(newSession)
+            }
+
+            override fun onLoadError(
+                session: GeckoSession,
+                uri: String?,
+                error: WebRequestError
+            ): GeckoResult<String>? {
+                // Security Hardening: NEVER bypass SSL/TLS errors; let Gecko display its safe error page.
+                return null
+            }
+        }
+
+        session.progressDelegate = object : GeckoSession.ProgressDelegate {
+            override fun onPageStart(session: GeckoSession, url: String) {
+                app.tabManager.updateTabMetadata(tabId) {
+                    it.copy(isLoading = true, progress = 10)
+                }
+                if (tabId == attachedTabId) {
+                    runOnUiThread {
+                        lastScrollY = 0
+                        resetToolbarVisible(animate = true)
+                        animateProgress(10, isLoading = true)
+                    }
+                }
+            }
+
+            override fun onPageStop(session: GeckoSession, success: Boolean) {
+                app.tabManager.updateTabMetadata(tabId) {
+                    it.copy(isLoading = false, progress = 100)
+                }
+                if (tabId == attachedTabId) {
+                    runOnUiThread { animateProgress(100, isLoading = false) }
+                }
+            }
+
+            override fun onProgressChange(session: GeckoSession, progress: Int) {
+                if (tabId == attachedTabId) {
+                    runOnUiThread { animateProgress(progress, isLoading = progress < 100) }
+                }
+            }
+
+            override fun onSecurityChange(
+                session: GeckoSession,
+                securityInfo: GeckoSession.ProgressDelegate.SecurityInformation
+            ) {
+                app.tabManager.updateTabMetadata(tabId) {
+                    it.copy(
+                        isSecure = securityInfo.isSecure,
+                        securityHost = securityInfo.host.orEmpty()
+                    )
+                }
+            }
+
+            override fun onSessionStateChange(
+                session: GeckoSession,
+                sessionState: GeckoSession.SessionState
+            ) {
+                app.tabManager.updateSessionState(tabId, sessionState)
+            }
+        }
+
+        session.contentDelegate = object : GeckoSession.ContentDelegate {
+            override fun onTitleChange(session: GeckoSession, title: String?) {
+                val cleanTitle = title.orEmpty()
+                app.tabManager.updateTabMetadata(tabId) { it.copy(title = cleanTitle) }
+            }
+
+            override fun onFullScreen(session: GeckoSession, fullScreen: Boolean) {
+                if (tabId != attachedTabId) return
+                runOnUiThread { handleFullscreen(fullScreen) }
+            }
+
+            override fun onExternalResponse(session: GeckoSession, response: WebResponse) {
+                val meta = DownloadHelper.extractMetadata(response)
+                runOnUiThread { confirmAndStartDownload(response, meta) }
+            }
+
+            override fun onCrash(session: GeckoSession) {
+                recoverCrashedTab(tabId)
+            }
+
+            override fun onKill(session: GeckoSession) {
+                recoverCrashedTab(tabId)
+            }
+        }
+
+        session.scrollDelegate = object : GeckoSession.ScrollDelegate {
+            override fun onScrollChanged(session: GeckoSession, scrollX: Int, scrollY: Int) {
+                if (tabId != attachedTabId || !currentSettings.dynamicToolbar) return
+                val deltaY = scrollY - lastScrollY
+                lastScrollY = scrollY
+                if (kotlin.math.abs(deltaY) < 4) return
+                applyToolbarScrollDelta(deltaY)
+            }
+        }
+
+        app.extensionManager.attachToSession(session)
+    }
+
+    private fun recoverCrashedTab(tabId: String) {
+        val tab = app.tabManager.getTabById(tabId) ?: return
+        tab.session?.close()
+        tab.session = null
+        if (tabId == attachedTabId) {
+            runOnUiThread {
+                val freshSession = app.tabManager.ensureLiveSession(tab, loadIfFresh = true)
+                applyCanvasCoverColor()
+                binding.geckoView.setSession(freshSession)
+            }
+        }
+    }
+
+    // --- Tab Attachment, Zero-Flash & FLAG_SECURE ---
+
+    private fun attachTabToGeckoView(tab: BrowserTab) {
+        val session = app.tabManager.ensureLiveSession(tab, loadIfFresh = true)
+        app.extensionManager.attachToSession(session)
+
+        if (binding.geckoView.session !== session) {
+            applyCanvasCoverColor()
+            binding.geckoView.setSession(session)
+        }
+        attachedTabId = tab.id
+        lastScrollY = 0
+        resetToolbarVisible(animate = false)
+        updateFlagSecure(isPrivate = tab.isPrivate)
+        renderActiveTabChrome(tab)
+    }
+
+    private fun applyCanvasCoverColor() {
+        val bgColor = ContextCompat.getColor(this, R.color.bg_canvas)
+        binding.geckoView.coverUntilFirstPaint(bgColor)
+    }
+
+    private fun updateFlagSecure(isPrivate: Boolean) {
+        if (isPrivate) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
+    // --- Reactive UI Rendering ---
+
+    private fun observeAppFlows() {
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                launch {
+                    app.settingsRepository.settingsFlow.collect { settings ->
+                        currentSettings = settings
+                        SettingsActivity.applyNightMode(settings.themeMode)
+                        app.runtimeProvider.applySettings(settings)
+                        if (!settings.dynamicToolbar) {
+                            resetToolbarVisible(animate = true)
+                        }
+                    }
+                }
+                launch {
+                    app.tabManager.state.collect { state ->
+                        val active = state.activeTab
+                        val sameModeCount = if (active?.isPrivate == true) {
+                            state.privateTabs.size
+                        } else {
+                            state.normalTabs.size
+                        }
+                        binding.tvTabCount.text = if (sameModeCount > 99) ":D" else sameModeCount.toString()
+                        if (active != null && active.id == attachedTabId) {
+                            renderActiveTabChrome(active)
+                        }
+                    }
+                }
+                launch {
+                    app.extensionManager.status.collect { status ->
+                        renderUBlockStatus(status)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun renderActiveTabChrome(tab: BrowserTab) {
+        updateFlagSecure(tab.isPrivate)
+        binding.urlPillContainer.setBackgroundResource(
+            if (tab.isPrivate) R.drawable.bg_url_pill_private else R.drawable.bg_url_pill
+        )
+        binding.etUrlBar.setHint(
+            if (tab.isPrivate) R.string.hint_url_or_search_private else R.string.hint_url_or_search
+        )
+
+        if (!binding.etUrlBar.hasFocus()) {
+            updateAddressBarDisplay(tab)
+        }
+
+        // Security icon indicator
+        when {
+            tab.isSecure -> {
+                binding.btnSecurity.setImageResource(R.drawable.ic_lock)
+                binding.btnSecurity.setColorFilter(ContextCompat.getColor(this, R.color.accent_shield_active))
+            }
+            UrlSecurityHelper.isHttpInsecure(tab.url) -> {
+                binding.btnSecurity.setImageResource(R.drawable.ic_warning)
+                binding.btnSecurity.setColorFilter(ContextCompat.getColor(this, R.color.accent_warning))
+            }
+            else -> {
+                binding.btnSecurity.setImageResource(
+                    if (tab.isPrivate) R.drawable.ic_private_mask else R.drawable.ic_public
+                )
+                binding.btnSecurity.setColorFilter(
+                    ContextCompat.getColor(
+                        this,
+                        if (tab.isPrivate) R.color.accent_private else R.color.text_secondary
+                    )
+                )
+            }
+        }
+
+        binding.btnReloadStop.setImageResource(
+            if (tab.isLoading) R.drawable.ic_close else R.drawable.ic_refresh
+        )
+        binding.btnBack.isEnabled = tab.canGoBack
+        binding.btnBack.alpha = if (tab.canGoBack) 1.0f else 0.35f
+        binding.btnForward.isEnabled = tab.canGoForward
+        binding.btnForward.alpha = if (tab.canGoForward) 1.0f else 0.35f
+    }
+
+    private fun updateAddressBarDisplay(tab: BrowserTab) {
+        val hostColor = ContextCompat.getColor(this, R.color.text_primary)
+        val mutedColor = ContextCompat.getColor(this, R.color.text_secondary)
+        val formatted = UrlSecurityHelper.formatDisplayUrl(tab.url, hostColor, mutedColor)
+        binding.etUrlBar.setText(formatted)
+    }
+
+    private fun animateProgress(progress: Int, isLoading: Boolean) {
+        val fraction = (progress / 100f).coerceIn(0.05f, 1f)
+        if (isLoading) {
+            binding.progressBarView.animate()
+                .alpha(1f)
+                .scaleX(fraction)
+                .setDuration(120L)
+                .start()
+        } else {
+            binding.progressBarView.animate()
+                .scaleX(1f)
+                .alpha(0f)
+                .setDuration(180L)
+                .withEndAction { binding.progressBarView.scaleX = 0f }
+                .start()
+        }
+    }
+
+    private fun renderUBlockStatus(status: UBlockStatus) {
+        when (status) {
+            is UBlockStatus.Installed -> {
+                binding.uBlockBanner.visibility = View.GONE
+                binding.ivShieldIcon.setColorFilter(
+                    ContextCompat.getColor(this, R.color.accent_shield_active)
+                )
+                if (status.badgeText.isNotBlank()) {
+                    binding.tvShieldBadge.text = status.badgeText
+                    binding.tvShieldBadge.visibility = View.VISIBLE
+                } else {
+                    binding.tvShieldBadge.visibility = View.GONE
+                }
+            }
+            is UBlockStatus.Installing -> {
+                binding.uBlockBanner.visibility = View.GONE
+                binding.ivShieldIcon.setColorFilter(
+                    ContextCompat.getColor(this, R.color.accent_primary)
+                )
+                binding.tvShieldBadge.visibility = View.GONE
+                Snackbar.make(binding.rootContainer, R.string.ublock_installing, Snackbar.LENGTH_SHORT)
+                    .setAnchorView(binding.bottomBarContainer)
+                    .show()
+            }
+            is UBlockStatus.NotInstalled -> {
+                binding.ivShieldIcon.setColorFilter(
+                    ContextCompat.getColor(this, R.color.text_secondary)
+                )
+                binding.tvShieldBadge.visibility = View.GONE
+                if (!uBlockBannerDismissed && !isFullscreen) {
+                    binding.uBlockBanner.visibility = View.VISIBLE
+                }
+            }
+            is UBlockStatus.Error -> {
+                binding.ivShieldIcon.setColorFilter(
+                    ContextCompat.getColor(this, R.color.accent_warning)
+                )
+                binding.tvShieldBadge.visibility = View.GONE
+                Snackbar.make(binding.rootContainer, status.message, Snackbar.LENGTH_LONG)
+                    .setAnchorView(binding.bottomBarContainer)
+                    .show()
+            }
+            is UBlockStatus.Checking -> Unit
+        }
+    }
+
+    // --- Fullscreen Video ---
+
+    private fun handleFullscreen(enter: Boolean) {
+        isFullscreen = enter
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        if (enter) {
+            orientationBeforeFullscreen = requestedOrientation
+            binding.bottomBarContainer.visibility = View.GONE
+            binding.uBlockBanner.visibility = View.GONE
+            binding.findInPageBar.visibility = View.GONE
+            binding.geckoView.setDynamicToolbarMaxHeight(0)
+            binding.geckoView.setVerticalClipping(0)
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+            requestedOrientation = orientationBeforeFullscreen
+            binding.bottomBarContainer.visibility = View.VISIBLE
+            if (toolbarHeightPx > 0) {
+                binding.geckoView.setDynamicToolbarMaxHeight(toolbarHeightPx)
+            }
+            resetToolbarVisible(animate = false)
+        }
+    }
+
+    // --- Security Dialogs (Downloads, External Apps, WebExtension Installs) ---
+
+    private fun confirmAndStartDownload(
+        response: WebResponse,
+        meta: com.example.security.DownloadMetadata
+    ) {
+        val sizeStr = DownloadHelper.formatByteSize(meta.contentLengthBytes)
+        val details = buildString {
+            append("Tệp: ").append(meta.fileName)
+            if (sizeStr.isNotEmpty()) append("\nKích thước: ").append(sizeStr)
+            if (meta.originHost.isNotEmpty()) append("\nNguồn: ").append(meta.originHost)
+        }
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.dialog_download_title)
+            .setMessage(details)
+            .setNegativeButton(R.string.dialog_cancel) { _, _ ->
+                runCatching { response.body?.close() }
+            }
+            .setPositiveButton(R.string.dialog_download_action) { _, _ ->
+                Toast.makeText(
+                    this,
+                    getString(R.string.msg_download_started, meta.fileName),
+                    Toast.LENGTH_SHORT
+                ).show()
+                lifecycleScope.launch {
+                    when (val res = DownloadHelper.saveResponseToDownloads(this@MainActivity, response, meta)) {
+                        is DownloadResult.Success -> {
+                            Snackbar.make(
+                                binding.rootContainer,
+                                getString(R.string.msg_download_saved, res.savedLocation),
+                                Snackbar.LENGTH_LONG
+                            ).setAnchorView(binding.bottomBarContainer).show()
+                        }
+                        is DownloadResult.Failure -> {
+                            Snackbar.make(
+                                binding.rootContainer,
+                                res.message,
+                                Snackbar.LENGTH_LONG
+                            ).setAnchorView(binding.bottomBarContainer).show()
+                        }
+                    }
+                }
+            }
+            .setOnCancelListener {
+                runCatching { response.body?.close() }
+            }
+            .show()
+    }
+
+    private fun promptExternalAppNavigation(uriString: String) {
+        val intent = runCatching {
+            if (uriString.startsWith("intent://", ignoreCase = true)) {
+                Intent.parseUri(uriString, Intent.URI_INTENT_SCHEME).apply {
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                    component = null
+                    selector = null
+                }
+            } else {
+                Intent(Intent.ACTION_VIEW, Uri.parse(uriString))
+            }
+        }.getOrNull() ?: return
+
+        val resolved = packageManager.resolveActivity(intent, 0) ?: return
+        val targetAppName = resolved.loadLabel(packageManager)?.toString().orEmpty()
+            .ifBlank { resolved.activityInfo.packageName }
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.dialog_external_app_title)
+            .setMessage("Trang web muốn mở ứng dụng \"$targetAppName\".\n\n$uriString")
+            .setNegativeButton(R.string.dialog_cancel, null)
+            .setPositiveButton(R.string.dialog_external_app_action) { _, _ ->
+                runCatching { startActivity(intent) }
+            }
+            .show()
+    }
+
+    private fun showExtensionInstallConfirmation(req: ExtensionInstallPromptRequest) {
+        val meta = req.extension.metaData
+        val summary = buildString {
+            append("Tên: ").append(meta.name.orEmpty().ifBlank { req.extension.id })
+            append("\nID: ").append(req.extension.id)
+            if (req.permissions.isNotEmpty()) {
+                append("\n\nQuyền yêu cầu:\n• ").append(req.permissions.joinToString("\n• "))
+            }
+            if (req.origins.isNotEmpty()) {
+                append("\n\nPhạm vi trang web:\n• ").append(req.origins.take(5).joinToString("\n• "))
+            }
+        }
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.dialog_extension_install_title)
+            .setMessage(summary)
+            .setNegativeButton(R.string.dialog_block) { _, _ ->
+                req.result.complete(WebExtension.PermissionPromptResponse(false, false, false))
+            }
+            .setPositiveButton(R.string.dialog_allow) { _, _ ->
+                req.result.complete(WebExtension.PermissionPromptResponse(true, true, false))
+            }
+            .setOnCancelListener {
+                req.result.complete(WebExtension.PermissionPromptResponse(false, false, false))
+            }
+            .show()
+    }
+
+    // --- TabSwitcherSheet.Listener ---
+
+    override fun onTabSelected(tabId: String) {
+        app.tabManager.selectTab(tabId)?.let { attachTabToGeckoView(it) }
+    }
+
+    override fun onTabClosed(tabId: String) {
+        app.tabManager.closeTab(tabId)?.let { attachTabToGeckoView(it) }
+    }
+
+    override fun onCreateNewTab(isPrivate: Boolean) {
+        val tab = app.tabManager.createTab(
+            url = if (isPrivate) "about:blank" else TabManager.DEFAULT_HOME_URL,
+            isPrivate = isPrivate,
+            select = true
+        )
+        attachTabToGeckoView(tab)
+    }
+
+    override fun onCloseAllPrivateTabs() {
+        app.tabManager.closeAllPrivateTabs()?.let { attachTabToGeckoView(it) }
+    }
+
+    // --- MainMenuSheet.Listener ---
+
+    override fun onMenuNewTab() = onCreateNewTab(isPrivate = false)
+
+    override fun onMenuNewPrivateTab() = onCreateNewTab(isPrivate = true)
+
+    override fun onMenuToggleDesktopSite() {
+        val tab = app.tabManager.getActiveTab() ?: return
+        app.tabManager.toggleDesktopMode(tab.id)
+    }
+
+    override fun onMenuToggleBookmark() {
+        val tab = app.tabManager.getActiveTab() ?: return
+        if (tab.url.isBlank() || tab.url == "about:blank") return
+        lifecycleScope.launch {
+            val saved = app.repository.toggleBookmark(tab.title, tab.url)
+            Snackbar.make(
+                binding.rootContainer,
+                if (saved) R.string.msg_bookmark_saved else R.string.msg_bookmark_removed,
+                Snackbar.LENGTH_SHORT
+            ).setAnchorView(binding.bottomBarContainer).show()
+        }
+    }
+
+    override fun onMenuFindInPage() {
+        binding.findInPageBar.visibility = View.VISIBLE
+        binding.etFindQuery.requestFocus()
+        showKeyboard(binding.etFindQuery)
+    }
+
+    override fun onMenuShareCurrentUrl() {
+        val tab = app.tabManager.getActiveTab() ?: return
+        if (tab.url.isBlank() || tab.url == "about:blank") return
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, tab.title)
+            putExtra(Intent.EXTRA_TEXT, tab.url)
+        }
+        startActivity(Intent.createChooser(shareIntent, getString(R.string.menu_share)))
+    }
+
+    override fun onMenuOpenBookmarksHistory() {
+        bookmarksLauncher.launch(Intent(this, BookmarksActivity::class.java))
+    }
+
+    override fun onMenuOpenUBlockSettings() {
+        openUBlockDashboardOrInstall()
+    }
+
+    override fun onMenuOpenBrowserSettings() {
+        settingsLauncher.launch(Intent(this, SettingsActivity::class.java))
+    }
+
+    override fun onMenuQuickClearData() {
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.dialog_clear_data_title)
+            .setMessage(R.string.dialog_clear_data_message)
+            .setNegativeButton(R.string.dialog_cancel, null)
+            .setPositiveButton(R.string.dialog_confirm) { _, _ ->
+                app.runtimeProvider.clearAllBrowsingData()
+                app.faviconCache.clear()
+                lifecycleScope.launch { app.repository.clearHistory() }
+                Snackbar.make(binding.rootContainer, R.string.msg_data_cleared, Snackbar.LENGTH_SHORT)
+                    .setAnchorView(binding.bottomBarContainer)
+                    .show()
+            }
+            .show()
+    }
+
+    // --- Helpers ---
+
+    private fun openUBlockDashboardOrInstall() {
+        if (!app.extensionManager.openUBlockDashboard()) {
+            app.extensionManager.installUBlockOrigin()
+        }
+    }
+
+    private fun loadUrlInActiveTab(url: String) {
+        val active = app.tabManager.getActiveTab() ?: app.tabManager.ensureInitialTab(url)
+        val session = app.tabManager.ensureLiveSession(active, loadIfFresh = false)
+        if (binding.geckoView.session !== session) {
+            attachTabToGeckoView(active)
+        }
+        session.loadUri(url)
+    }
+
+    private fun extractSafeIntentUrl(intent: Intent?): String? {
+        if (intent?.action != Intent.ACTION_VIEW) return null
+        val uri = intent.data
+        return if (UrlSecurityHelper.isSafeExternalIntentUrl(uri)) uri.toString() else null
+    }
+
+    private fun showKeyboard(view: View) {
+        val imm = getSystemService(InputMethodManager::class.java)
+        imm?.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
+    }
+
+    private fun hideKeyboard() {
+        val imm = getSystemService(InputMethodManager::class.java)
+        currentFocus?.let { imm?.hideSoftInputFromWindow(it.windowToken, 0) }
+    }
+}

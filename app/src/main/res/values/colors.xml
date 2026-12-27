@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Light Mode Palette -->
+    <color name="bg_canvas">#FFFFFF</color>
+    <color name="bg_bottom_bar">#F6F8FB</color>
+    <color name="bg_url_pill">#E9EFF6</color>
+    <color name="bg_url_pill_private">#F3EEFF</color>
+    <color name="bg_sheet">#FFFFFF</color>
+    <color name="bg_card">#F1F5F9</color>
+    <color name="divider_hairline">#E2E8F0</color>
+
+    <color name="accent_primary">#0284C7</color>
+    <color name="accent_primary_container">#E0F2FE</color>
+    <color name="accent_on_primary">#FFFFFF</color>
+    <color name="accent_shield_active">#0D9488</color>
+    <color name="accent_warning">#D97706</color>
+    <color name="accent_danger">#DC2626</color>
+    <color name="accent_private">#6D28D9</color>
+    <color name="accent_private_container">#EDE9FE</color>
+
+    <color name="text_primary">#0F172A</color>
+    <color name="text_secondary">#64748B</color>
+    <color name="icon_tint">#334155</color>
+</resources>

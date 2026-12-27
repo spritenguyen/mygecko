@@ -1,0 +1,109 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">GeckoLite</string>
+    <string name="title_bookmarks_history">Dấu trang &amp; Lịch sử</string>
+    <string name="title_settings">Cài đặt GeckoLite</string>
+
+    <!-- Address bar & Navigation -->
+    <string name="hint_url_or_search">Tìm kiếm hoặc nhập địa chỉ web</string>
+    <string name="hint_url_or_search_private">Duyệt ẩn danh — không lưu lịch sử</string>
+    <string name="cd_security_status">Trạng thái bảo mật kết nối</string>
+    <string name="cd_reload_or_stop">Tải lại hoặc dừng tải trang</string>
+    <string name="cd_ublock_shield">uBlock Origin chặn quảng cáo</string>
+    <string name="cd_back">Quay lại trang trước</string>
+    <string name="cd_forward">Đi tới trang sau</string>
+    <string name="cd_new_tab_quick">Mở tab mới</string>
+    <string name="cd_tab_switcher">Quản lý danh sách tab</string>
+    <string name="cd_main_menu">Mở menu trình duyệt</string>
+    <string name="cd_close">Đóng</string>
+    <string name="cd_delete">Xóa</string>
+    <string name="cd_find_prev">Kết quả trước</string>
+    <string name="cd_find_next">Kết quả tiếp theo</string>
+
+    <!-- uBlock Banner & Status -->
+    <string name="ublock_banner_title">Bật chặn quảng cáo uBlock Origin</string>
+    <string name="ublock_banner_subtitle">Cài trực tiếp từ Mozilla AMO — hỗ trợ Tab ẩn danh</string>
+    <string name="ublock_banner_action">Cài 1 chạm</string>
+    <string name="ublock_installing">Đang cài đặt uBlock Origin…</string>
+    <string name="ublock_installed_format">uBlock Origin v%1$s đang hoạt động</string>
+    <string name="ublock_not_installed">Chưa cài đặt uBlock Origin</string>
+    <string name="ublock_popup_title">uBlock Origin</string>
+    <string name="ublock_open_dashboard">Bảng điều khiển</string>
+
+    <!-- Find in Page -->
+    <string name="hint_find_in_page">Tìm trong trang…</string>
+
+    <!-- Tab Switcher -->
+    <string name="tabs_normal_header">Tab thường</string>
+    <string name="tabs_private_header">Tab ẩn danh</string>
+    <string name="tabs_new_normal">Tab mới</string>
+    <string name="tabs_new_private">Tab ẩn danh</string>
+    <string name="tabs_close_all_private">Đóng tất cả ẩn danh</string>
+    <string name="tab_hibernated_badge">Ngủ đông</string>
+    <string name="tab_untitled">Tab mới</string>
+
+    <!-- Main Menu -->
+    <string name="menu_new_tab">Tab mới</string>
+    <string name="menu_new_private_tab">Tab ẩn danh mới</string>
+    <string name="menu_desktop_site">Trang web cho máy tính</string>
+    <string name="menu_find_in_page">Tìm trong trang</string>
+    <string name="menu_share">Chia sẻ liên kết</string>
+    <string name="menu_bookmark_add">Lưu dấu trang</string>
+    <string name="menu_bookmark_remove">Bỏ dấu trang</string>
+    <string name="menu_bookmarks_history">Dấu trang &amp; Lịch sử</string>
+    <string name="menu_ublock_settings">Cài đặt uBlock Origin</string>
+    <string name="menu_browser_settings">Cài đặt trình duyệt</string>
+    <string name="menu_clear_data">Xóa nhanh dữ liệu duyệt web</string>
+
+    <!-- Bookmarks & History -->
+    <string name="tab_bookmarks">Dấu trang</string>
+    <string name="tab_history">Lịch sử</string>
+    <string name="hint_search_items">Tìm dấu trang hoặc lịch sử…</string>
+    <string name="empty_bookmarks">Chưa có dấu trang nào được lưu</string>
+    <string name="empty_history">Lịch sử duyệt web đang trống</string>
+    <string name="action_clear_history">Xóa lịch sử</string>
+
+    <!-- Settings -->
+    <string name="settings_section_privacy">Quyền riêng tư &amp; Bảo mật</string>
+    <string name="settings_section_appearance">Giao diện &amp; Trải nghiệm 120Hz</string>
+    <string name="settings_section_extensions">Chặn quảng cáo (uBlock Origin)</string>
+    <string name="settings_section_data">Dữ liệu duyệt web</string>
+    <string name="settings_search_engine">Công cụ tìm kiếm</string>
+    <string name="settings_https_only">Chế độ chỉ dùng HTTPS (HTTPS-Only)</string>
+    <string name="settings_https_only_desc">Tự động nâng cấp mọi kết nối lên HTTPS và cảnh báo khi trang chỉ hỗ trợ HTTP</string>
+    <string name="settings_etp_mode">Chống theo dõi nâng cao (ETP)</string>
+    <string name="settings_etp_standard">Tiêu chuẩn + Total Cookie Protection (Khuyên dùng với uBlock)</string>
+    <string name="settings_etp_strict">Nghiêm ngặt (Strict — có thể tăng lọc trùng)</string>
+    <string name="settings_save_history">Lưu lịch sử duyệt web (Tab thường)</string>
+    <string name="settings_save_history_desc">Tab ẩn danh không bao giờ lưu lịch sử</string>
+    <string name="settings_dynamic_toolbar">Tự ẩn thanh công cụ khi cuộn</string>
+    <string name="settings_dynamic_toolbar_desc">Trượt mượt 120Hz thuần GPU bằng translationY</string>
+    <string name="settings_theme_mode">Chủ đề giao diện</string>
+    <string name="settings_theme_system">Theo hệ thống (AMOLED Dark khi tối)</string>
+    <string name="settings_theme_dark">Luôn dùng nền đen AMOLED</string>
+    <string name="settings_theme_light">Luôn dùng nền sáng</string>
+    <string name="settings_ublock_update">Kiểm tra cập nhật uBlock Origin</string>
+    <string name="settings_ublock_dashboard">Mở bảng điều khiển &amp; Bộ lọc (ABPVN)</string>
+    <string name="settings_clear_all_data">Xóa toàn bộ dữ liệu duyệt web</string>
+    <string name="settings_clear_all_data_desc">Xóa cookie, bộ nhớ đệm, dữ liệu trang web và lịch sử</string>
+
+    <!-- Security & Confirmation Dialogs -->
+    <string name="dialog_cancel">Hủy</string>
+    <string name="dialog_confirm">Xác nhận</string>
+    <string name="dialog_allow">Cho phép</string>
+    <string name="dialog_block">Chặn</string>
+    <string name="dialog_download_title">Xác nhận tải tệp xuống</string>
+    <string name="dialog_download_action">Tải xuống</string>
+    <string name="dialog_external_app_title">Mở ứng dụng bên ngoài?</string>
+    <string name="dialog_external_app_action">Mở ứng dụng</string>
+    <string name="dialog_extension_install_title">Xác nhận cài tiện ích mở rộng</string>
+    <string name="dialog_js_block_more">Chặn thêm hộp thoại từ trang này</string>
+    <string name="dialog_clear_data_title">Xóa toàn bộ dữ liệu?</string>
+    <string name="dialog_clear_data_message">Thao tác này sẽ xóa toàn bộ cookie, bộ nhớ đệm, dữ liệu lưu trữ của trang web và lịch sử duyệt web. Dấu trang và uBlock Origin vẫn được giữ lại.</string>
+    <string name="msg_data_cleared">Đã xóa sạch dữ liệu duyệt web và lịch sử</string>
+    <string name="msg_bookmark_saved">Đã lưu vào dấu trang</string>
+    <string name="msg_bookmark_removed">Đã xóa khỏi dấu trang</string>
+    <string name="msg_download_started">Đang tải xuống %1$s…</string>
+    <string name="msg_download_saved">Đã lưu tệp: %1$s</string>
+    <string name="msg_private_wiped">Đã đóng toàn bộ Tab ẩn danh và dọn bộ nhớ</string>
+</resources>

@@ -1,0 +1,29 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended"
+  ],
+  "packageRules": [
+    {
+      "description": "Track Mozilla GeckoView stable releases from Mozilla Maven for zero-cost security patching",
+      "matchManagers": [
+        "gradle"
+      ],
+      "matchPackagePrefixes": [
+        "org.mozilla.geckoview:"
+      ],
+      "registryUrls": [
+        "https://maven.mozilla.org/maven2/"
+      ],
+      "groupName": "Mozilla GeckoView",
+      "labels": [
+        "security-update",
+        "geckoview"
+      ],
+      "prPriority": 10,
+      "schedule": [
+        "at any time"
+      ]
+    }
+  ]
+}
