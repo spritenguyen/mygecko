@@ -18,6 +18,7 @@
         android:paddingEnd="8dp">
 
         <ImageView
+            android:id="@+id/ivExtensionPopupIcon"
             android:layout_width="22dp"
             android:layout_height="22dp"
             android:contentDescription="@null"
@@ -25,6 +26,7 @@
             app:tint="@color/accent_shield_active" />
 
         <TextView
+            android:id="@+id/tvExtensionPopupTitle"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_marginStart="10dp"
@@ -35,7 +37,7 @@
             android:textStyle="bold" />
 
         <com.google.android.material.button.MaterialButton
-            android:id="@+id/btnOpenUblockDashboard"
+            android:id="@+id/btnOpenExtensionDashboard"
             style="@style/Widget.Material3.Button.TextButton"
             android:layout_width="wrap_content"
             android:layout_height="48dp"

@@ -55,21 +55,6 @@
             android:parentActivityName=".MainActivity"
             android:theme="@style/Theme.GeckoLite" />
 
-        <activity
-            android:name=".ui.UserscriptsActivity"
-            android:exported="false"
-            android:label="@string/title_userscripts"
-            android:parentActivityName=".MainActivity"
-            android:theme="@style/Theme.GeckoLite" />
-
-        <activity
-            android:name=".ui.UserscriptEditorActivity"
-            android:exported="false"
-            android:label="@string/title_userscript_editor_new"
-            android:parentActivityName=".ui.UserscriptsActivity"
-            android:theme="@style/Theme.GeckoLite"
-            android:windowSoftInputMode="adjustResize" />
-
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

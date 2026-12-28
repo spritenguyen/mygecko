@@ -84,12 +84,14 @@ object UrlSecurityHelper {
     fun formatDisplayUrl(
         rawUrl: String,
         hostColor: Int,
-        mutedColor: Int
+        mutedColor: Int,
+        extensionNameResolver: ((String) -> String)? = null
     ): CharSequence {
         val safeUrl = sanitizeRawUrl(rawUrl).take(512)
         if (safeUrl.isEmpty() || safeUrl == "about:blank") return ""
         if (safeUrl.startsWith("moz-extension://")) {
-            return SpannableString("uBlock Origin").apply {
+            val label = extensionNameResolver?.invoke(safeUrl) ?: "Tiện ích mở rộng"
+            return SpannableString(label).apply {
                 setSpan(ForegroundColorSpan(hostColor), 0, length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
         }

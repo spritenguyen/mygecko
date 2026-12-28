@@ -9,9 +9,8 @@ import com.example.core.TabManager
 import com.example.data.SettingsRepository
 import com.example.data.db.BrowserDatabase
 import com.example.data.db.BrowserRepository
-import com.example.userscript.UserscriptEngine
-import com.example.userscript.UserscriptRepository
 import com.example.video.VideoAssistantBridge
+import com.example.video.VideoAssistantController
 
 /**
  * Process-wide Manual DI container with ultra-clean Main Thread cold start:
@@ -39,25 +38,14 @@ class BrowserApplication : Application() {
         )
     }
 
-    val userscriptRepository: UserscriptRepository by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
-        UserscriptRepository(
-            scriptDao = database.userscriptDao(),
-            storageDao = database.userscriptStorageDao(),
-            resourceDao = database.userscriptResourceDao()
-        )
-    }
-
     val videoAssistantBridge: VideoAssistantBridge by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         VideoAssistantBridge()
     }
 
-    val userscriptEngine: UserscriptEngine by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
-        UserscriptEngine(
-            context = this,
+    val videoAssistantController: VideoAssistantController by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        VideoAssistantController(
             runtimeProvider = runtimeProvider,
-            repository = userscriptRepository,
-            settingsRepository = settingsRepository,
-            videoBridge = videoAssistantBridge
+            bridge = videoAssistantBridge
         )
     }
 

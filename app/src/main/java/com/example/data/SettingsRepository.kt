@@ -58,7 +58,6 @@ data class BrowserSettings(
     val etpMode: EtpMode = EtpMode.STANDARD,
     val dynamicToolbar: Boolean = true,
     val autoHideStatusBar: Boolean = false,
-    val userscriptsEnabled: Boolean = true,
     val videoAssistantEnabled: Boolean = true,
     val saveHistory: Boolean = true,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
@@ -73,7 +72,6 @@ class SettingsRepository(private val context: Context) {
         val ETP_MODE = stringPreferencesKey("etp_mode")
         val DYNAMIC_TOOLBAR = booleanPreferencesKey("dynamic_toolbar")
         val AUTO_HIDE_STATUS_BAR = booleanPreferencesKey("auto_hide_status_bar")
-        val USERSCRIPTS_ENABLED = booleanPreferencesKey("userscripts_enabled")
         val VIDEO_ASSISTANT_ENABLED = booleanPreferencesKey("video_assistant_enabled")
         val SAVE_HISTORY = booleanPreferencesKey("save_history")
         val THEME_MODE = stringPreferencesKey("theme_mode")
@@ -87,7 +85,6 @@ class SettingsRepository(private val context: Context) {
             etpMode = EtpMode.fromKey(prefs[Keys.ETP_MODE]),
             dynamicToolbar = prefs[Keys.DYNAMIC_TOOLBAR] ?: true,
             autoHideStatusBar = prefs[Keys.AUTO_HIDE_STATUS_BAR] ?: false,
-            userscriptsEnabled = prefs[Keys.USERSCRIPTS_ENABLED] ?: true,
             videoAssistantEnabled = prefs[Keys.VIDEO_ASSISTANT_ENABLED] ?: true,
             saveHistory = prefs[Keys.SAVE_HISTORY] ?: true,
             themeMode = ThemeMode.fromKey(prefs[Keys.THEME_MODE]),
@@ -115,10 +112,6 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setAutoHideStatusBar(enabled: Boolean) {
         context.browserSettingsDataStore.edit { it[Keys.AUTO_HIDE_STATUS_BAR] = enabled }
-    }
-
-    suspend fun setUserscriptsEnabled(enabled: Boolean) {
-        context.browserSettingsDataStore.edit { it[Keys.USERSCRIPTS_ENABLED] = enabled }
     }
 
     suspend fun setVideoAssistantEnabled(enabled: Boolean) {

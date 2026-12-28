@@ -99,7 +99,7 @@
     <string name="dialog_extension_install_title">Xác nhận cài tiện ích mở rộng</string>
     <string name="dialog_js_block_more">Chặn thêm hộp thoại từ trang này</string>
     <string name="dialog_clear_data_title">Xóa toàn bộ dữ liệu?</string>
-    <string name="dialog_clear_data_message">Thao tác này sẽ xóa toàn bộ cookie, bộ nhớ đệm, dữ liệu lưu trữ của trang web và lịch sử duyệt web. Dấu trang và uBlock Origin vẫn được giữ lại.</string>
+    <string name="dialog_clear_data_message">Thao tác này sẽ xóa toàn bộ cookie, bộ nhớ đệm, dữ liệu lưu trữ của trang web và lịch sử duyệt web. Dấu trang, uBlock Origin và Violentmonkey vẫn được giữ lại.</string>
     <string name="msg_data_cleared">Đã xóa sạch dữ liệu duyệt web và lịch sử</string>
     <string name="msg_bookmark_saved">Đã lưu vào dấu trang</string>
     <string name="msg_bookmark_removed">Đã xóa khỏi dấu trang</string>
@@ -111,46 +111,21 @@
     <string name="settings_auto_hide_status_bar">Tự ẩn thanh trạng thái khi cuộn</string>
     <string name="settings_auto_hide_status_bar_desc">Mặc định luôn tách riêng khỏi vùng khuyết camera; bật để ẩn đồng hồ &amp; pin khi cuộn đọc</string>
 
-    <!-- Native Userscripts -->
-    <string name="title_userscripts">Userscripts (Native)</string>
-    <string name="title_userscript_editor_new">Tạo Userscript mới</string>
-    <string name="title_userscript_editor_edit">Chỉnh sửa Userscript</string>
-    <string name="menu_userscripts">Userscripts</string>
-    <string name="menu_userscripts_active_format">Userscripts (%1$d đang chạy)</string>
-    <string name="menu_userscript_commands_header">Lệnh Userscript trên trang này</string>
-    <string name="settings_section_userscripts">Userscripts (Native Engine)</string>
-    <string name="settings_manage_userscripts">Quản lý &amp; Soạn thảo Userscripts</string>
-    <string name="settings_manage_userscripts_desc">Chạy mã .user.js tương thích Tampermonkey / Violentmonkey — 100% tự viết sạch</string>
-    <string name="userscript_engine_toggle">Bật Userscript Engine</string>
-    <string name="userscript_engine_toggle_desc">Tự động chạy các script phù hợp trên trang web (hỗ trợ GM_* &amp; GM.*)</string>
-    <string name="userscript_empty_title">Chưa có Userscript nào</string>
-    <string name="userscript_empty_desc">Tự động bắt liên kết .user.js trên GreasyFork/GitHub, nhập tệp từ máy hoặc tự viết script mới ngay trong trình duyệt.</string>
-    <string name="userscript_action_create">Tạo mới</string>
-    <string name="userscript_action_import">Nhập tệp</string>
-    <string name="userscript_action_save">Lưu script</string>
-    <string name="userscript_import_url">Cài đặt từ URL (.user.js)</string>
-    <string name="userscript_import_file">Nhập tệp .user.js từ máy</string>
-    <string name="userscript_import_url_hint">https://greasyfork.org/.../example.user.js</string>
-    <string name="userscript_editor_hint">Dán hoặc viết mã Userscript có tiêu đề // ==UserScript==…</string>
-    <string name="cd_script_actions">Tùy chọn userscript</string>
-    <string name="cd_toggle_word_wrap">Bật hoặc tắt tự xuống dòng</string>
-    <string name="userscript_menu_edit">Sửa mã nguồn</string>
-    <string name="userscript_menu_update">Kiểm tra cập nhật</string>
-    <string name="userscript_menu_clear_storage">Xóa bộ nhớ GM của script</string>
-    <string name="userscript_menu_delete">Xóa script</string>
-    <string name="userscript_install_title">Cài đặt Userscript</string>
-    <string name="userscript_update_title">Cập nhật Userscript</string>
-    <string name="userscript_install_action">Cài đặt</string>
-    <string name="userscript_update_action">Cập nhật</string>
-    <string name="userscript_view_source">Xem mã nguồn</string>
-    <string name="userscript_fetching">Đang tải thông tin userscript…</string>
-    <string name="userscript_installed_msg">Đã cài đặt \"%1$s\" — tải lại trang để áp dụng</string>
-    <string name="userscript_updated_msg">Đã cập nhật \"%1$s\" v%2$s</string>
-    <string name="userscript_deleted_msg">Đã xóa \"%1$s\"</string>
-    <string name="userscript_storage_cleared_msg">Đã xóa bộ nhớ GM của \"%1$s\"</string>
-    <string name="userscript_invalid_header_title">Thiếu khối // ==UserScript==</string>
-    <string name="userscript_invalid_header_msg">Mã nguồn chưa có tiêu đề // ==UserScript== … // ==/UserScript== chuẩn. Bạn vẫn muốn lưu chứ?</string>
-    <string name="userscript_save_anyway">Vẫn lưu</string>
+    <!-- Violentmonkey (Userscripts) -->
+    <string name="menu_violentmonkey">Violentmonkey (Userscripts)</string>
+    <string name="menu_violentmonkey_badge_format">Violentmonkey (%1$s)</string>
+    <string name="menu_violentmonkey_not_installed">Cài đặt Violentmonkey (Userscripts)</string>
+    <string name="menu_violentmonkey_installing">Đang cài đặt Violentmonkey…</string>
+    <string name="violentmonkey_popup_title">Violentmonkey</string>
+    <string name="violentmonkey_installing">Đang cài đặt Violentmonkey…</string>
+    <string name="violentmonkey_installed_format">Violentmonkey v%1$s đang hoạt động</string>
+    <string name="violentmonkey_not_installed">Chưa cài đặt Violentmonkey</string>
+    <string name="settings_section_violentmonkey">Userscripts (Violentmonkey)</string>
+    <string name="settings_violentmonkey_install">Cài đặt Violentmonkey (1 chạm)</string>
+    <string name="settings_violentmonkey_update">Kiểm tra cập nhật Violentmonkey</string>
+    <string name="settings_violentmonkey_dashboard">Mở bảng điều khiển Violentmonkey</string>
+    <string name="msg_violentmonkey_installing">Đang tải Violentmonkey từ Mozilla AMO…</string>
+    <string name="msg_violentmonkey_installed">Đã cài Violentmonkey — chạm lại mục trong Menu để mở</string>
 
     <!-- Native Video Assistant -->
     <string name="settings_video_assistant">Trình xem phim Native (Video Assistant)</string>
@@ -172,14 +147,4 @@
     <string name="cd_video_lock">Khóa cảm ứng màn hình</string>
     <string name="cd_video_mute">Tắt hoặc bật tiếng</string>
     <string name="video_pip_unavailable">Thiết bị không hỗ trợ chế độ Hình trong hình (PiP)</string>
-
-    <!-- Userscript Runtime Diagnostics & Logs -->
-    <string name="userscript_log_dialog_title">Nhật ký • %1$s</string>
-    <string name="userscript_log_copy">Sao chép log</string>
-    <string name="userscript_log_copied">Đã sao chép nhật ký vào bộ nhớ tạm</string>
-    <string name="userscript_log_clear">Xóa log</string>
-    <string name="userscript_log_cleared">Đã xóa nhật ký</string>
-    <string name="userscript_menu_view_log">Xem nhật ký thực thi (Log)</string>
-    <string name="menu_userscripts_status_error_format">Userscripts (%1$d chạy, %2$d lỗi)</string>
-    <string name="menu_userscripts_page_status_header">Trạng thái Userscript trên trang này (chạm để xem log)</string>
 </resources>

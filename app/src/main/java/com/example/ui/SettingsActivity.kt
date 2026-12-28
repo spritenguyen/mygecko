@@ -13,7 +13,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.example.BrowserApplication
 import com.example.R
-import com.example.core.UBlockStatus
+import com.example.core.ExtensionStatus
 import com.example.data.BrowserSettings
 import com.example.data.EtpMode
 import com.example.data.SearchEngine
@@ -132,8 +132,15 @@ class SettingsActivity : AppCompatActivity() {
             lifecycleScope.launch { settingsRepo.setVideoAssistantEnabled(isChecked) }
         }
 
-        binding.rowManageUserscripts.setOnClickListener {
-            startActivity(Intent(this, UserscriptsActivity::class.java))
+        binding.btnViolentmonkeyUpdate.setOnClickListener {
+            app.extensionManager.updateViolentmonkey { _, msg ->
+                runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() }
+            }
+        }
+
+        binding.btnViolentmonkeyDashboard.setOnClickListener {
+            setResult(RESULT_OK, Intent().putExtra(EXTRA_OPEN_VIOLENTMONKEY_DASHBOARD, true))
+            finish()
         }
 
         binding.btnUblockUpdate.setOnClickListener {
@@ -174,23 +181,31 @@ class SettingsActivity : AppCompatActivity() {
                 launch {
                     app.extensionManager.status.collect { status ->
                         binding.tvUblockStatus.text = when (status) {
-                            is UBlockStatus.Checking -> getString(R.string.ublock_installing)
-                            is UBlockStatus.Installing -> getString(R.string.ublock_installing)
-                            is UBlockStatus.NotInstalled -> getString(R.string.ublock_not_installed)
-                            is UBlockStatus.Installed -> getString(R.string.ublock_installed_format, status.version)
-                            is UBlockStatus.Error -> status.message
+                            is ExtensionStatus.Checking -> getString(R.string.ublock_installing)
+                            is ExtensionStatus.Installing -> getString(R.string.ublock_installing)
+                            is ExtensionStatus.NotInstalled -> getString(R.string.ublock_not_installed)
+                            is ExtensionStatus.Installed -> getString(R.string.ublock_installed_format, status.version)
+                            is ExtensionStatus.Error -> status.message
                         }
-                        binding.btnUblockDashboard.isEnabled = status is UBlockStatus.Installed
+                        binding.btnUblockDashboard.isEnabled = status is ExtensionStatus.Installed
                     }
                 }
                 launch {
-                    app.userscriptEngine.repository.allScripts.collect { scripts ->
-                        val enabledCount = scripts.count { it.enabled }
-                        binding.tvUserscriptsSummary.text = if (scripts.isEmpty()) {
-                            getString(R.string.settings_manage_userscripts_desc)
-                        } else {
-                            "Đã cài ${scripts.size} script ($enabledCount đang bật) — 100% Native Engine"
+                    app.extensionManager.violentmonkeyStatus.collect { status ->
+                        binding.tvViolentmonkeyStatus.text = when (status) {
+                            is ExtensionStatus.Checking -> getString(R.string.violentmonkey_installing)
+                            is ExtensionStatus.Installing -> getString(R.string.violentmonkey_installing)
+                            is ExtensionStatus.NotInstalled -> getString(R.string.violentmonkey_not_installed)
+                            is ExtensionStatus.Installed -> getString(R.string.violentmonkey_installed_format, status.version)
+                            is ExtensionStatus.Error -> status.message
                         }
+                        val installed = status is ExtensionStatus.Installed
+                        binding.btnViolentmonkeyUpdate.text = getString(
+                            if (installed) R.string.settings_violentmonkey_update
+                            else R.string.settings_violentmonkey_install
+                        )
+                        binding.btnViolentmonkeyUpdate.isEnabled = status !is ExtensionStatus.Installing
+                        binding.btnViolentmonkeyDashboard.isEnabled = installed
                     }
                 }
             }
@@ -219,6 +234,7 @@ class SettingsActivity : AppCompatActivity() {
 
     companion object {
         const val EXTRA_OPEN_UBLOCK_DASHBOARD = "open_ublock_dashboard"
+        const val EXTRA_OPEN_VIOLENTMONKEY_DASHBOARD = "open_violentmonkey_dashboard"
 
         fun applyNightMode(mode: ThemeMode) {
             val nightMode = when (mode) {

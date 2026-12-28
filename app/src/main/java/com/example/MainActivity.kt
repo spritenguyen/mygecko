@@ -41,8 +41,8 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.example.core.BrowserTab
 import com.example.core.ExtensionInstallPromptRequest
+import com.example.core.ExtensionStatus
 import com.example.core.TabManager
-import com.example.core.UBlockStatus
 import com.example.data.BrowserSettings
 import com.example.databinding.ActivityMainBinding
 import com.example.security.DownloadHelper
@@ -54,11 +54,6 @@ import com.example.ui.ExtensionPopupDialog
 import com.example.ui.MainMenuSheet
 import com.example.ui.SettingsActivity
 import com.example.ui.TabSwitcherSheet
-import com.example.ui.UserscriptInstallDialog
-import com.example.ui.UserscriptsActivity
-import com.example.userscript.ScriptInstallResult
-import com.example.userscript.UserscriptMenuCommand
-import com.example.userscript.UserscriptParser
 import com.example.video.VideoPlaybackState
 import com.example.video.VideoPlayerHudController
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
@@ -130,7 +125,7 @@ class MainActivity : AppCompatActivity(),
     private var rightSafeInsetPx = 0
     private var isStatusBarAutoHidden = false
     private var statusBarScrollAccum = 0
-    private val bypassedUserscriptUrls = mutableSetOf<String>()
+    private var pendingViolentmonkeyInstallNotice = false
 
     // Pending SAF file upload callback
     private var pendingFileCallback: ((List<Uri>) -> Unit)? = null
@@ -165,10 +160,15 @@ class MainActivity : AppCompatActivity(),
     private val settingsLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        if (result.resultCode == RESULT_OK &&
-            result.data?.getBooleanExtra(SettingsActivity.EXTRA_OPEN_UBLOCK_DASHBOARD, false) == true
-        ) {
-            openUBlockDashboardOrInstall()
+        if (result.resultCode == RESULT_OK) {
+            when {
+                result.data?.getBooleanExtra(SettingsActivity.EXTRA_OPEN_UBLOCK_DASHBOARD, false) == true -> {
+                    openUBlockDashboardOrInstall()
+                }
+                result.data?.getBooleanExtra(SettingsActivity.EXTRA_OPEN_VIOLENTMONKEY_DASHBOARD, false) == true -> {
+                    openViolentmonkeyDashboardOrInstall()
+                }
+            }
         }
     }
 
@@ -201,11 +201,11 @@ class MainActivity : AppCompatActivity(),
 
         observeAppFlows()
 
-        // Defer non-critical background work (uBlock + Native Userscript Engine + lazy background tab restore)
+        // Defer non-critical background work (uBlock + Violentmonkey + Video Assistant bridge + lazy tab restore)
         // until AFTER the first frame draws for instantaneous Cold Start.
         window.decorView.post {
             app.extensionManager.initializeAsync()
-            app.userscriptEngine.initializeAsync()
+            app.videoAssistantController.initializeAsync()
             app.tabManager.restoreSavedTabsLazily { restoredActiveTab ->
                 attachTabToGeckoView(restoredActiveTab)
             }
@@ -694,7 +694,7 @@ class MainActivity : AppCompatActivity(),
             app.tabManager.getLiveSessions()
         }
 
-        app.userscriptEngine.liveSessionsProvider = {
+        app.videoAssistantController.liveSessionsProvider = {
             app.tabManager.getLiveSessions()
         }
 
@@ -702,13 +702,13 @@ class MainActivity : AppCompatActivity(),
             runOnUiThread { showExtensionInstallConfirmation(req) }
         }
 
-        app.extensionManager.onOpenExtensionPopup = { popupSession ->
+        app.extensionManager.onOpenExtensionPopup = { popupRequest ->
             runOnUiThread {
                 val existing = supportFragmentManager.findFragmentByTag(ExtensionPopupDialog.TAG)
                     as? ExtensionPopupDialog
                 existing?.dismissAllowingStateLoss()
                 val dialog = ExtensionPopupDialog()
-                dialog.attachPopupSession(popupSession)
+                dialog.attachPopupRequest(popupRequest)
                 dialog.show(supportFragmentManager, ExtensionPopupDialog.TAG)
             }
         }
@@ -721,39 +721,32 @@ class MainActivity : AppCompatActivity(),
             }
         }
 
-        app.extensionManager.onOpenExtensionTab = { url ->
-            val targetUrl = url ?: "about:blank"
+        app.extensionManager.onOpenExtensionTab = { url, active, autoLoad ->
+            val targetUrl = if (autoLoad) (url ?: "about:blank") else "about:blank"
             val newTab = app.tabManager.createTab(
                 url = targetUrl,
                 isPrivate = false,
-                select = true
+                select = active
             )
-            runOnUiThread { attachTabToGeckoView(newTab) }
-            app.tabManager.ensureLiveSession(newTab, loadIfFresh = false)
-        }
-
-        app.userscriptEngine.onOpenTab = { url, active ->
-            runOnUiThread {
-                val parentPrivate = app.tabManager.getActiveTab()?.isPrivate == true
-                val newTab = app.tabManager.createTab(
-                    url = url,
-                    isPrivate = parentPrivate,
-                    select = active
-                )
-                if (active) {
-                    attachTabToGeckoView(newTab)
-                } else {
-                    app.tabManager.ensureLiveSession(newTab, loadIfFresh = true)
-                }
+            val session = app.tabManager.ensureLiveSession(
+                newTab,
+                loadIfFresh = autoLoad && targetUrl != "about:blank"
+            )
+            if (active) {
+                runOnUiThread { attachTabToGeckoView(newTab) }
             }
+            session
         }
 
-        app.userscriptEngine.onShowNotification = { title, text ->
+        app.extensionManager.onCloseExtensionTab = { targetSession ->
             runOnUiThread {
-                val msg = if (text.isNotBlank()) "$title: $text" else title
-                Snackbar.make(binding.rootContainer, msg, Snackbar.LENGTH_LONG)
-                    .setAnchorView(binding.bottomBarContainer)
-                    .show()
+                val tabToClose = app.tabManager.state.value.tabs.firstOrNull { it.session === targetSession }
+                if (tabToClose != null) {
+                    val nextActive = app.tabManager.closeTab(tabToClose.id)
+                    if (nextActive != null) {
+                        attachTabToGeckoView(nextActive)
+                    }
+                }
             }
         }
 
@@ -800,9 +793,6 @@ class MainActivity : AppCompatActivity(),
                 app.tabManager.updateTabMetadata(tabId) { tab ->
                     tab.copy(url = safeUrl)
                 }
-                if (tabId == attachedTabId) {
-                    app.userscriptEngine.onActiveTabUrlChanged(safeUrl)
-                }
 
                 val currentTab = app.tabManager.getTabById(tabId)
                 if (currentTab != null && !currentTab.isPrivate && currentSettings.saveHistory) {
@@ -825,10 +815,6 @@ class MainActivity : AppCompatActivity(),
                 request: GeckoSession.NavigationDelegate.LoadRequest
             ): GeckoResult<AllowOrDeny> {
                 val uri = request.uri
-                if (UserscriptParser.isUserScriptUrl(uri) && !bypassedUserscriptUrls.remove(uri)) {
-                    runOnUiThread { interceptAndPromptUserscriptUrl(uri, session) }
-                    return GeckoResult.fromValue(AllowOrDeny.DENY)
-                }
                 if (UrlSecurityHelper.isInternalAllowedUrl(uri)) {
                     return GeckoResult.fromValue(AllowOrDeny.ALLOW)
                 }
@@ -866,9 +852,6 @@ class MainActivity : AppCompatActivity(),
             override fun onPageStart(session: GeckoSession, url: String) {
                 app.tabManager.updateTabMetadata(tabId) {
                     it.copy(isLoading = true, progress = 10)
-                }
-                if (url.isNotBlank()) {
-                    app.userscriptEngine.clearPageStateForUrl(url)
                 }
                 if (tabId == attachedTabId) {
                     runOnUiThread {
@@ -933,12 +916,6 @@ class MainActivity : AppCompatActivity(),
 
             override fun onExternalResponse(session: GeckoSession, response: WebResponse) {
                 val meta = DownloadHelper.extractMetadata(response)
-                if (UserscriptParser.isUserScriptUrl(response.uri) ||
-                    meta.fileName.endsWith(".user.js", ignoreCase = true)
-                ) {
-                    runOnUiThread { handleUserscriptExternalResponse(response, meta) }
-                    return
-                }
                 runOnUiThread { confirmAndStartDownload(response, meta) }
             }
 
@@ -967,7 +944,7 @@ class MainActivity : AppCompatActivity(),
         }
 
         app.extensionManager.attachToSession(session)
-        app.userscriptEngine.attachToSession(session)
+        app.videoAssistantController.attachToSession(session)
     }
 
     private fun recoverCrashedTab(tabId: String) {
@@ -988,7 +965,7 @@ class MainActivity : AppCompatActivity(),
     private fun attachTabToGeckoView(tab: BrowserTab) {
         val session = app.tabManager.ensureLiveSession(tab, loadIfFresh = true)
         app.extensionManager.attachToSession(session)
-        app.userscriptEngine.attachToSession(session)
+        app.videoAssistantController.attachToSession(session)
         app.tabManager.syncWebExtensionActiveTab(session)
         app.extensionManager.onActiveSessionChanged(session)
 
@@ -1005,7 +982,6 @@ class MainActivity : AppCompatActivity(),
         statusBarScrollAccum = 0
         resetToolbarVisible(animate = false)
         setStatusBarAutoHidden(false, animate = false)
-        app.userscriptEngine.onActiveTabUrlChanged(tab.url)
         updateFlagSecure(isPrivate = tab.isPrivate)
         renderActiveTabChrome(tab)
     }
@@ -1066,6 +1042,29 @@ class MainActivity : AppCompatActivity(),
                 launch {
                     app.extensionManager.status.collect { status ->
                         renderUBlockStatus(status)
+                    }
+                }
+                launch {
+                    app.extensionManager.violentmonkeyStatus.collect { status ->
+                        if (pendingViolentmonkeyInstallNotice && status is ExtensionStatus.Installed) {
+                            pendingViolentmonkeyInstallNotice = false
+                            Snackbar.make(
+                                binding.rootContainer,
+                                R.string.msg_violentmonkey_installed,
+                                Snackbar.LENGTH_LONG
+                            ).setAnchorView(binding.bottomBarContainer)
+                                .setAction(R.string.ublock_open_dashboard) {
+                                    app.extensionManager.openViolentmonkeyDashboard()
+                                }
+                                .show()
+                        } else if (pendingViolentmonkeyInstallNotice && status is ExtensionStatus.Error) {
+                            pendingViolentmonkeyInstallNotice = false
+                            Snackbar.make(
+                                binding.rootContainer,
+                                status.message,
+                                Snackbar.LENGTH_LONG
+                            ).setAnchorView(binding.bottomBarContainer).show()
+                        }
                     }
                 }
                 launch {
@@ -1137,7 +1136,12 @@ class MainActivity : AppCompatActivity(),
     private fun updateAddressBarDisplay(tab: BrowserTab) {
         val hostColor = ContextCompat.getColor(this, R.color.text_primary)
         val mutedColor = ContextCompat.getColor(this, R.color.text_secondary)
-        val formatted = UrlSecurityHelper.formatDisplayUrl(tab.url, hostColor, mutedColor)
+        val formatted = UrlSecurityHelper.formatDisplayUrl(
+            rawUrl = tab.url,
+            hostColor = hostColor,
+            mutedColor = mutedColor,
+            extensionNameResolver = { app.extensionManager.resolveExtensionDisplayName(it) }
+        )
         binding.etUrlBar.setText(formatted)
     }
 
@@ -1159,9 +1163,9 @@ class MainActivity : AppCompatActivity(),
         }
     }
 
-    private fun renderUBlockStatus(status: UBlockStatus) {
+    private fun renderUBlockStatus(status: ExtensionStatus) {
         when (status) {
-            is UBlockStatus.Installed -> {
+            is ExtensionStatus.Installed -> {
                 binding.uBlockBanner.visibility = View.GONE
                 binding.ivShieldIcon.setColorFilter(
                     ContextCompat.getColor(this, R.color.accent_shield_active)
@@ -1173,7 +1177,7 @@ class MainActivity : AppCompatActivity(),
                     binding.tvShieldBadge.visibility = View.GONE
                 }
             }
-            is UBlockStatus.Installing -> {
+            is ExtensionStatus.Installing -> {
                 binding.uBlockBanner.visibility = View.GONE
                 binding.ivShieldIcon.setColorFilter(
                     ContextCompat.getColor(this, R.color.accent_primary)
@@ -1183,7 +1187,7 @@ class MainActivity : AppCompatActivity(),
                     .setAnchorView(binding.bottomBarContainer)
                     .show()
             }
-            is UBlockStatus.NotInstalled -> {
+            is ExtensionStatus.NotInstalled -> {
                 binding.ivShieldIcon.setColorFilter(
                     ContextCompat.getColor(this, R.color.text_secondary)
                 )
@@ -1192,7 +1196,7 @@ class MainActivity : AppCompatActivity(),
                     binding.uBlockBanner.visibility = View.VISIBLE
                 }
             }
-            is UBlockStatus.Error -> {
+            is ExtensionStatus.Error -> {
                 binding.ivShieldIcon.setColorFilter(
                     ContextCompat.getColor(this, R.color.accent_warning)
                 )
@@ -1201,7 +1205,7 @@ class MainActivity : AppCompatActivity(),
                     .setAnchorView(binding.bottomBarContainer)
                     .show()
             }
-            is UBlockStatus.Checking -> Unit
+            is ExtensionStatus.Checking -> Unit
         }
     }
 
@@ -1568,12 +1572,28 @@ class MainActivity : AppCompatActivity(),
         openUBlockDashboardOrInstall()
     }
 
-    override fun onMenuOpenUserscripts() {
-        startActivity(Intent(this, UserscriptsActivity::class.java))
-    }
-
-    override fun onMenuInvokeUserscriptCommand(command: UserscriptMenuCommand) {
-        app.userscriptEngine.invokeMenuCommand(command)
+    override fun onMenuOpenViolentmonkey() {
+        when (app.extensionManager.violentmonkeyStatus.value) {
+            is ExtensionStatus.Installed -> {
+                app.extensionManager.triggerViolentmonkeyAction(app.tabManager.getActiveTab()?.session)
+            }
+            is ExtensionStatus.Installing -> {
+                Snackbar.make(
+                    binding.rootContainer,
+                    R.string.msg_violentmonkey_installing,
+                    Snackbar.LENGTH_SHORT
+                ).setAnchorView(binding.bottomBarContainer).show()
+            }
+            else -> {
+                pendingViolentmonkeyInstallNotice = true
+                Snackbar.make(
+                    binding.rootContainer,
+                    R.string.msg_violentmonkey_installing,
+                    Snackbar.LENGTH_SHORT
+                ).setAnchorView(binding.bottomBarContainer).show()
+                app.extensionManager.installViolentmonkey()
+            }
+        }
     }
 
     override fun onMenuOpenBrowserSettings() {
@@ -1596,96 +1616,18 @@ class MainActivity : AppCompatActivity(),
             .show()
     }
 
-    // --- Native Userscript Auto-Detection (.user.js) ---
-
-    private fun interceptAndPromptUserscriptUrl(url: String, session: GeckoSession) {
-        Toast.makeText(this, R.string.userscript_fetching, Toast.LENGTH_SHORT).show()
-        lifecycleScope.launch {
-            val fetched = app.userscriptEngine.repository.fetchRemoteScriptText(url)
-            val code = fetched.getOrNull()
-            if (code != null && UserscriptParser.hasMetadataHeader(code)) {
-                promptUserscriptInstall(code = code, sourceUrl = url)
-            } else {
-                // Not a valid userscript — load normally without intercepting again
-                bypassedUserscriptUrls += url
-                session.loadUri(url)
-            }
-        }
-    }
-
-    private fun handleUserscriptExternalResponse(
-        response: WebResponse,
-        meta: com.example.security.DownloadMetadata
-    ) {
-        lifecycleScope.launch {
-            val code = withContext(Dispatchers.IO) {
-                runCatching {
-                    response.body?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-                }.getOrNull()
-            }
-            if (!code.isNullOrBlank() && UserscriptParser.hasMetadataHeader(code)) {
-                promptUserscriptInstall(
-                    code = code,
-                    sourceUrl = response.uri,
-                    fallbackName = meta.fileName.removeSuffix(".user.js")
-                )
-            } else {
-                Snackbar.make(
-                    binding.rootContainer,
-                    "Tệp .user.js không chứa khối // ==UserScript== hợp lệ",
-                    Snackbar.LENGTH_LONG
-                ).setAnchorView(binding.bottomBarContainer).show()
-            }
-        }
-    }
-
-    private suspend fun promptUserscriptInstall(
-        code: String,
-        sourceUrl: String,
-        fallbackName: String = "Downloaded Script"
-    ) {
-        val parsed = UserscriptParser.parse(code, fallbackName = fallbackName, sourceUrl = sourceUrl)
-        val existing = app.userscriptEngine.repository.findExistingByIdentity(parsed.namespace, parsed.name)
-        UserscriptInstallDialog.show(
-            context = this,
-            meta = parsed,
-            sourceCode = code,
-            sourceUrl = sourceUrl,
-            isUpdate = existing != null
-        ) {
-            lifecycleScope.launch {
-                when (
-                    val res = app.userscriptEngine.repository.saveOrInstallScript(
-                        sourceCode = code,
-                        sourceUrl = sourceUrl,
-                        fallbackName = fallbackName
-                    )
-                ) {
-                    is ScriptInstallResult.Installed -> {
-                        val msg = if (res.isUpdate) {
-                            getString(R.string.userscript_updated_msg, res.script.name, res.script.version)
-                        } else {
-                            getString(R.string.userscript_installed_msg, res.script.name)
-                        }
-                        Snackbar.make(binding.rootContainer, msg, Snackbar.LENGTH_LONG)
-                            .setAnchorView(binding.bottomBarContainer)
-                            .show()
-                    }
-                    is ScriptInstallResult.Failure -> {
-                        Snackbar.make(binding.rootContainer, res.message, Snackbar.LENGTH_LONG)
-                            .setAnchorView(binding.bottomBarContainer)
-                            .show()
-                    }
-                }
-            }
-        }
-    }
-
     // --- Helpers ---
 
     private fun openUBlockDashboardOrInstall() {
         if (!app.extensionManager.openUBlockDashboard()) {
             app.extensionManager.installUBlockOrigin()
+        }
+    }
+
+    private fun openViolentmonkeyDashboardOrInstall() {
+        if (!app.extensionManager.openViolentmonkeyDashboard()) {
+            pendingViolentmonkeyInstallNotice = true
+            app.extensionManager.installViolentmonkey()
         }
     }
 

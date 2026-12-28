@@ -1,21 +1,17 @@
 {
   "manifest_version": 2,
-  "name": "NDB Native Userscript Engine",
-  "version": "1.2.0",
-  "description": "100% in-house Tampermonkey/Violentmonkey compatible userscript runtime & Video Assistant bridge for NDB Browser.",
+  "name": "NDB Video Assistant Bridge",
+  "version": "2.0.0",
+  "description": "Lightweight built-in video playback bridge for NDB Browser Video Assistant and PiP.",
   "browser_specific_settings": {
     "gecko": {
       "id": "userscripts@ndb.browser"
     }
   },
-  "content_security_policy": "script-src 'self' 'unsafe-eval'; object-src 'self'",
   "permissions": [
     "nativeMessaging",
     "geckoViewAddons",
-    "tabs",
-    "webRequest",
-    "webRequestBlocking",
-    "<all_urls>"
+    "tabs"
   ],
   "background": {
     "scripts": [
@@ -29,7 +25,6 @@
         "https://*/*"
       ],
       "js": [
-        "content_bridge.js",
         "video_bridge.js"
       ],
       "run_at": "document_start",
