@@ -110,6 +110,8 @@
     <!-- Status bar & Cutout Settings -->
     <string name="settings_auto_hide_status_bar">Tự ẩn thanh trạng thái khi cuộn</string>
     <string name="settings_auto_hide_status_bar_desc">Mặc định luôn tách riêng khỏi vùng khuyết camera; bật để ẩn đồng hồ &amp; pin khi cuộn đọc</string>
+    <string name="settings_open_new_tab_on_launch">Mở tab mới khi khởi động lại</string>
+    <string name="settings_open_new_tab_on_launch_desc">Mặc định tắt để luôn quay lại đúng tab cũ; bật để mở sẵn 1 tab trang chủ mới (tự tái sử dụng nếu tab cũ vẫn trống)</string>
 
     <!-- Violentmonkey (Userscripts) -->
     <string name="menu_violentmonkey">Violentmonkey (Userscripts)</string>

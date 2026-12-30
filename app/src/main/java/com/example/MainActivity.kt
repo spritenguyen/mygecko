@@ -721,21 +721,65 @@ class MainActivity : AppCompatActivity(),
             }
         }
 
-        app.extensionManager.onOpenExtensionTab = { url, active, autoLoad ->
-            val targetUrl = if (autoLoad) (url ?: "about:blank") else "about:blank"
-            val newTab = app.tabManager.createTab(
-                url = targetUrl,
-                isPrivate = false,
-                select = active
-            )
-            val session = app.tabManager.ensureLiveSession(
-                newTab,
-                loadIfFresh = autoLoad && targetUrl != "about:blank"
-            )
-            if (active) {
-                runOnUiThread { attachTabToGeckoView(newTab) }
+        app.extensionManager.onOpenExtensionTab = { url, active, reuseIfOpen ->
+            val targetUrl = url?.trim().takeUnless { it.isNullOrEmpty() } ?: "about:blank"
+
+            val reusableTab = if (reuseIfOpen && targetUrl != "about:blank") {
+                app.tabManager.findReusableExtensionTab(targetUrl)
+            } else {
+                null
             }
-            session
+
+            val dismissPopupIfShowing = {
+                val popup = supportFragmentManager.findFragmentByTag(ExtensionPopupDialog.TAG)
+                    as? ExtensionPopupDialog
+                popup?.dismissAllowingStateLoss()
+            }
+
+            if (reusableTab != null) {
+                val selectedTab = app.tabManager.selectTab(reusableTab.id) ?: reusableTab
+                val liveSession = app.tabManager.ensureLiveSession(selectedTab, loadIfFresh = false)
+                val attachAndSync = {
+                    if (active) {
+                        dismissPopupIfShowing()
+                        attachTabToGeckoView(selectedTab)
+                    }
+                    if (selectedTab.url != targetUrl) {
+                        liveSession.loadUri(targetUrl)
+                    }
+                }
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    attachAndSync()
+                } else {
+                    runOnUiThread(attachAndSync)
+                }
+                liveSession
+            } else {
+                val newTab = app.tabManager.createTab(
+                    url = "about:blank",
+                    isPrivate = false,
+                    select = active
+                )
+                val session = app.tabManager.ensureLiveSession(newTab, loadIfFresh = false)
+                if (targetUrl != "about:blank") {
+                    app.tabManager.updateTabMetadata(newTab.id) { it.copy(url = targetUrl) }
+                }
+                val attachAndLoad = {
+                    if (active) {
+                        dismissPopupIfShowing()
+                        attachTabToGeckoView(app.tabManager.getTabById(newTab.id) ?: newTab)
+                    }
+                    if (targetUrl != "about:blank") {
+                        session.loadUri(targetUrl)
+                    }
+                }
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    attachAndLoad()
+                } else {
+                    runOnUiThread(attachAndLoad)
+                }
+                session
+            }
         }
 
         app.extensionManager.onCloseExtensionTab = { targetSession ->

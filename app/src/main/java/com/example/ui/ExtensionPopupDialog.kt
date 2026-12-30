@@ -77,8 +77,9 @@ class ExtensionPopupDialog : BottomSheetDialogFragment() {
 
         binding.btnOpenExtensionDashboard.setOnClickListener {
             val app = requireActivity().application as BrowserApplication
-            app.extensionManager.openDashboardById(extensionId)
+            val targetExtId = extensionId
             dismissAllowingStateLoss()
+            app.extensionManager.openDashboardById(targetExtId)
         }
 
         binding.btnCloseExtensionPopup.setOnClickListener {

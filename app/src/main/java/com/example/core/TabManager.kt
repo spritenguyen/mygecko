@@ -13,6 +13,7 @@ import kotlinx.coroutines.launch
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoSessionSettings
+import android.net.Uri
 import java.util.UUID
 
 data class TabManagerState(
@@ -55,6 +56,8 @@ class TabManager(
     var onAllPrivateTabsClosed: (() -> Unit)? = null
 
     private var restoredFromDb = false
+    @Volatile
+    private var transientStartupTabId: String? = null
     private var activeWebExtensionSession: GeckoSession? = null
 
     fun getActiveTab(): BrowserTab? = _state.value.activeTab
@@ -78,17 +81,34 @@ class TabManager(
 
     /**
      * Ensures at least one active tab exists synchronously for first-frame rendering.
+     * When launched without an external URL, creates a lightweight transient placeholder tab
+     * (never persisted to Room or lastActiveNormalTabId) so [restoreSavedTabsLazily] can
+     * cleanly restore the exact previous tabs without spawning duplicate tabs on every restart.
      */
     fun ensureInitialTab(initialUrl: String? = null): BrowserTab {
         val existing = _state.value.activeTab
         if (existing != null) {
             if (!initialUrl.isNullOrBlank()) {
+                if (existing.id == transientStartupTabId) {
+                    transientStartupTabId = null
+                }
                 val session = ensureLiveSession(existing)
                 session.loadUri(initialUrl)
             }
             return existing
         }
-        return createTab(url = initialUrl ?: DEFAULT_HOME_URL, isPrivate = false, select = true)
+        return if (initialUrl.isNullOrBlank()) {
+            val placeholder = createTab(
+                url = "about:blank",
+                isPrivate = false,
+                select = true,
+                persist = false
+            )
+            transientStartupTabId = placeholder.id
+            placeholder
+        } else {
+            createTab(url = initialUrl, isPrivate = false, select = true, persist = true)
+        }
     }
 
     /**
@@ -100,12 +120,40 @@ class TabManager(
         restoredFromDb = true
 
         scope.launch {
-            val saved = repository.loadSavedTabs()
-            if (saved.isEmpty()) return@launch
+            val rawSaved = repository.loadSavedTabs()
             val settings = settingsRepository.getSnapshot()
-            val current = _state.value
+            val placeholderId = transientStartupTabId
 
-            val restoredTabs = saved.map { entity ->
+            // Deduplicate leftover blank/home tabs accumulated by older builds, keeping real web tabs intact.
+            val cleanedSaved = deduplicateBlankHomeTabs(rawSaved, settings.lastActiveNormalTabId)
+
+            val current = _state.value
+            val currentActive = current.activeTab
+
+            if (cleanedSaved.isEmpty()) {
+                // First run or no saved tabs: promote transient placeholder to the default home tab
+                if (placeholderId != null && currentActive != null && currentActive.id == placeholderId) {
+                    transientStartupTabId = null
+                    val targetUrl = if (isBlankOrHomeUrl(currentActive.url)) DEFAULT_HOME_URL else currentActive.url
+                    updateTabInList(placeholderId) { it.copy(url = targetUrl) }
+                    val promoted = getTabById(placeholderId)
+                    if (promoted != null) {
+                        persistNormalTabAsync(promoted)
+                        settingsRepository.setLastActiveNormalTabId(promoted.id)
+                        scope.launch(Dispatchers.Main) {
+                            val live = ensureLiveSession(promoted, loadIfFresh = false)
+                            if (targetUrl != "about:blank") {
+                                live.loadUri(targetUrl)
+                            }
+                            applyActivePriority(live)
+                            onActiveTabReady(promoted)
+                        }
+                    }
+                }
+                return@launch
+            }
+
+            val restoredTabs = cleanedSaved.map { entity ->
                 BrowserTab(
                     id = entity.tabId,
                     url = entity.url,
@@ -118,37 +166,86 @@ class TabManager(
                 )
             }
 
-            // If user opened an external link or already navigated, append saved tabs in background (hibernated)
-            val currentActive = current.activeTab
-            val shouldReplaceInitialBlank = current.tabs.size == 1 &&
+            val isUntouchedPlaceholder = placeholderId != null &&
+                current.tabs.size == 1 &&
                 currentActive != null &&
+                currentActive.id == placeholderId &&
                 !currentActive.isPrivate &&
-                (currentActive.url == DEFAULT_HOME_URL || currentActive.url == "about:blank")
+                isBlankOrHomeUrl(currentActive.url)
 
-            if (shouldReplaceInitialBlank) {
-                // Close temporary placeholder session cleanly on Main via callback
-                val targetId = settings.lastActiveNormalTabId
-                    ?.takeIf { id -> restoredTabs.any { it.id == id } }
-                    ?: restoredTabs.first().id
-                val oldSession = currentActive?.session
-                _state.value = TabManagerState(tabs = restoredTabs, activeTabId = targetId)
-                scope.launch(Dispatchers.Main) {
-                    if (oldSession != null) {
-                        clearWebExtensionActiveFlag(oldSession)
-                        oldSession.close()
+            if (isUntouchedPlaceholder) {
+                val lastActiveSaved = settings.lastActiveNormalTabId
+                    ?.let { id -> restoredTabs.firstOrNull { it.id == id } }
+                    ?: restoredTabs.maxByOrNull { it.lastAccessedAt }
+                    ?: restoredTabs.first()
+
+                val shouldOpenFreshHomeTab = settings.openNewTabOnLaunch &&
+                    !isBlankOrHomeUrl(lastActiveSaved.url)
+
+                transientStartupTabId = null
+
+                if (shouldOpenFreshHomeTab) {
+                    val freshHomeTab = currentActive.copy(
+                        url = DEFAULT_HOME_URL,
+                        lastAccessedAt = System.currentTimeMillis()
+                    ).also {
+                        it.session = currentActive.session
+                        it.cachedSessionState = currentActive.cachedSessionState
                     }
-                    val selected = getTabById(targetId)
-                    if (selected != null) {
-                        val live = ensureLiveSession(selected)
+                    val merged = restoredTabs + freshHomeTab
+                    _state.value = TabManagerState(tabs = merged, activeTabId = freshHomeTab.id)
+                    persistNormalTabAsync(freshHomeTab)
+                    settingsRepository.setLastActiveNormalTabId(freshHomeTab.id)
+                    scope.launch(Dispatchers.Main) {
+                        val live = ensureLiveSession(freshHomeTab, loadIfFresh = false)
+                        live.loadUri(DEFAULT_HOME_URL)
                         applyActivePriority(live)
-                        onActiveTabReady(selected)
+                        onActiveTabReady(freshHomeTab)
+                    }
+                } else {
+                    // Default (or last active tab is already a blank/home tab): restore exact previous tabs
+                    val targetId = lastActiveSaved.id
+                    val oldSession = currentActive.session
+                    _state.value = TabManagerState(tabs = restoredTabs, activeTabId = targetId)
+                    settingsRepository.setLastActiveNormalTabId(targetId)
+                    scope.launch(Dispatchers.Main) {
+                        if (oldSession != null) {
+                            clearWebExtensionActiveFlag(oldSession)
+                            oldSession.close()
+                        }
+                        val selected = getTabById(targetId)
+                        if (selected != null) {
+                            val live = ensureLiveSession(selected)
+                            applyActivePriority(live)
+                            onActiveTabReady(selected)
+                        }
                     }
                 }
             } else {
+                // User launched via external link or already navigated before restore finished
+                transientStartupTabId = null
                 val existingIds = current.tabs.map { it.id }.toSet()
                 val merged = current.tabs + restoredTabs.filter { it.id !in existingIds }
                 _state.value = current.copy(tabs = merged)
+                currentActive?.takeIf { !it.isPrivate }?.let {
+                    persistNormalTabAsync(it)
+                    settingsRepository.setLastActiveNormalTabId(it.id)
+                }
             }
+        }
+    }
+
+    /**
+     * Finds an existing normal tab matching the given moz-extension:// dashboard/options URL
+     * (ignoring hash fragments like #settings.html or #scripts) so Dashboard tabs are reused.
+     */
+    fun findReusableExtensionTab(targetUrl: String): BrowserTab? {
+        if (!targetUrl.startsWith("moz-extension://")) return null
+        val targetBase = normalizeExtensionPageKey(targetUrl) ?: return null
+        return _state.value.tabs.firstOrNull { tab ->
+            !tab.isPrivate &&
+                tab.url.startsWith("moz-extension://") &&
+                normalizeExtensionPageKey(tab.url) == targetBase
         }
     }
 
@@ -156,7 +253,8 @@ class TabManager(
         url: String = DEFAULT_HOME_URL,
         isPrivate: Boolean = false,
         select: Boolean = true,
-        preCreatedSession: GeckoSession? = null
+        preCreatedSession: GeckoSession? = null,
+        persist: Boolean = true
     ): BrowserTab {
         val tabId = UUID.randomUUID().toString()
         val tab = BrowserTab(
@@ -186,9 +284,11 @@ class TabManager(
         }
 
         enforceLiveTabLimit()
-        persistNormalTabAsync(tab)
-        if (select && !tab.isPrivate) {
-            scope.launch { settingsRepository.setLastActiveNormalTabId(tab.id) }
+        if (persist) {
+            persistNormalTabAsync(tab)
+            if (select && !tab.isPrivate) {
+                scope.launch { settingsRepository.setLastActiveNormalTabId(tab.id) }
+            }
         }
         return tab
     }
@@ -464,8 +564,51 @@ class TabManager(
         _state.value = current.copy(tabs = updatedList)
     }
 
+    private suspend fun deduplicateBlankHomeTabs(
+        saved: List<SavedTabEntity>,
+        lastActiveTabId: String?
+    ): List<SavedTabEntity> {
+        val blankTabs = saved.filter { isBlankOrHomeUrl(it.url) }
+        if (blankTabs.size <= 1) return saved
+
+        // Keep at most one blank/home tab (preferring the last active one, otherwise the most recently accessed)
+        val keepBlankId = blankTabs.firstOrNull { it.tabId == lastActiveTabId }?.tabId
+            ?: blankTabs.maxByOrNull { it.lastAccessedAt }?.tabId
+        val duplicatesToDelete = blankTabs.filter { it.tabId != keepBlankId }
+        duplicatesToDelete.forEach { dup ->
+            repository.deleteSavedTab(dup.tabId)
+        }
+        val deleteIds = duplicatesToDelete.map { it.tabId }.toSet()
+        return saved.filterNot { it.tabId in deleteIds }
+    }
+
+    private fun isBlankOrHomeUrl(url: String?): Boolean {
+        val trimmed = url?.trim().orEmpty()
+        if (trimmed.isEmpty() || trimmed.equals("about:blank", ignoreCase = true)) return true
+        if (trimmed.equals(DEFAULT_HOME_URL, ignoreCase = true) ||
+            trimmed.equals("https://duckduckgo.com", ignoreCase = true)
+        ) {
+            return true
+        }
+        val uri = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return false
+        val host = uri.host?.lowercase().orEmpty()
+        val path = uri.path.orEmpty()
+        val query = uri.query.orEmpty()
+        return (host == "duckduckgo.com" || host == "www.duckduckgo.com") &&
+            (path.isEmpty() || path == "/") &&
+            query.isEmpty()
+    }
+
+    private fun normalizeExtensionPageKey(url: String): String? {
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return null
+        if (!uri.scheme.equals("moz-extension", ignoreCase = true)) return null
+        val host = uri.host?.lowercase() ?: return null
+        val path = uri.path?.trimEnd('/').orEmpty()
+        return "$host$path"
+    }
+
     private fun persistNormalTabAsync(tab: BrowserTab) {
-        if (tab.isPrivate) return
+        if (tab.isPrivate || tab.id == transientStartupTabId) return
         val index = _state.value.tabs.filter { !it.isPrivate }.indexOfFirst { it.id == tab.id }
             .coerceAtLeast(0)
         scope.launch {

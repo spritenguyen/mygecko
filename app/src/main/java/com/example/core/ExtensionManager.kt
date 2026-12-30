@@ -108,7 +108,7 @@ class ExtensionManager(
     var liveSessionsProvider: (() -> List<GeckoSession>)? = null
     var onRequestInstallConfirmation: ((ExtensionInstallPromptRequest) -> Unit)? = null
     var onOpenExtensionPopup: ((ExtensionPopupRequest) -> Unit)? = null
-    var onOpenExtensionTab: ((url: String?, active: Boolean, autoLoad: Boolean) -> GeckoSession)? = null
+    var onOpenExtensionTab: ((url: String?, active: Boolean, reuseIfOpen: Boolean) -> GeckoSession)? = null
     var onCloseExtensionTab: ((GeckoSession) -> Unit)? = null
     var onPopupFallbackNotice: ((String) -> Unit)? = null
 
@@ -355,16 +355,32 @@ class ExtensionManager(
     }
 
     private fun openExtensionOptionsPage(ext: WebExtension, fallbackPath: String): Boolean {
-        val optionsUrl = ext.metaData.optionsPageUrl
-        if (!optionsUrl.isNullOrBlank()) {
-            onOpenExtensionTab?.invoke(optionsUrl, true, true)
-            return true
+        val resolvedUrl = resolveOptionsUrl(ext, fallbackPath) ?: return false
+        onOpenExtensionTab?.invoke(resolvedUrl, true, true)
+        return true
+    }
+
+    private fun resolveOptionsUrl(ext: WebExtension, fallbackPath: String): String? {
+        val baseUrl = ext.metaData.baseUrl?.trimEnd('/')
+        val rawOptions = ext.metaData.optionsPageUrl?.trim()
+        return when {
+            !rawOptions.isNullOrBlank() && rawOptions.startsWith("moz-extension://") -> rawOptions
+            !rawOptions.isNullOrBlank() && !baseUrl.isNullOrBlank() ->
+                "$baseUrl/${rawOptions.trimStart('/')}"
+            !baseUrl.isNullOrBlank() -> "$baseUrl/$fallbackPath"
+            else -> null
         }
-        val baseUrl = ext.metaData.baseUrl
-        if (!baseUrl.isNullOrBlank()) {
-            onOpenExtensionTab?.invoke("${baseUrl.trimEnd('/')}/$fallbackPath", true, true)
-            return true
-        }
+    }
+
+    private fun isExtensionDashboardUrl(url: String?): Boolean {
+        if (url.isNullOrBlank() || !url.startsWith("moz-extension://")) return false
+        val cleanUrl = url.substringBefore('#').substringBefore('?')
+        val ublockDash = uBlockExtension?.let { resolveOptionsUrl(it, "dashboard.html") }
+            ?.substringBefore('#')?.substringBefore('?')
+        if (ublockDash != null && cleanUrl.equals(ublockDash, ignoreCase = true)) return true
+        val vmDash = violentmonkeyExtension?.let { resolveOptionsUrl(it, "options/index.html") }
+            ?.substringBefore('#')?.substringBefore('?')
+        if (vmDash != null && cleanUrl.equals(vmDash, ignoreCase = true)) return true
         return false
     }
 
@@ -650,7 +666,9 @@ class ExtensionManager(
         ): GeckoResult<GeckoSession>? {
             val opener = onOpenExtensionTab ?: return null
             val active = createDetails.active != false
-            val session = opener.invoke(createDetails.url, active, false)
+            val targetUrl = createDetails.url
+            val reuseIfOpen = isExtensionDashboardUrl(targetUrl)
+            val session = opener.invoke(targetUrl, active, reuseIfOpen)
             return GeckoResult.fromValue(session)
         }
     }

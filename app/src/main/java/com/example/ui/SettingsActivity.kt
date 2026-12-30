@@ -132,6 +132,11 @@ class SettingsActivity : AppCompatActivity() {
             lifecycleScope.launch { settingsRepo.setVideoAssistantEnabled(isChecked) }
         }
 
+        binding.switchOpenNewTabOnLaunch.setOnCheckedChangeListener { _, isChecked ->
+            if (isUpdatingUi) return@setOnCheckedChangeListener
+            lifecycleScope.launch { settingsRepo.setOpenNewTabOnLaunch(isChecked) }
+        }
+
         binding.btnViolentmonkeyUpdate.setOnClickListener {
             app.extensionManager.updateViolentmonkey { _, msg ->
                 runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() }
@@ -224,6 +229,7 @@ class SettingsActivity : AppCompatActivity() {
         binding.switchDynamicToolbar.isChecked = settings.dynamicToolbar
         binding.switchAutoHideStatusBar.isChecked = settings.autoHideStatusBar
         binding.switchVideoAssistant.isChecked = settings.videoAssistantEnabled
+        binding.switchOpenNewTabOnLaunch.isChecked = settings.openNewTabOnLaunch
         binding.tvThemeModeValue.text = when (settings.themeMode) {
             ThemeMode.SYSTEM -> getString(R.string.settings_theme_system)
             ThemeMode.DARK_AMOLED -> getString(R.string.settings_theme_dark)
