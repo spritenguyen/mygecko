@@ -8,7 +8,7 @@ on:
 
 permissions:
   contents: write
-  pull-requests: write
+  actions: write
 
 concurrency:
   group: auto-update-geckoview
@@ -21,6 +21,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
+          ref: main
           fetch-depth: 0
 
       - name: Check Mozilla Maven for newer stable GeckoView
@@ -42,7 +43,7 @@ jobs:
         if: steps.geckoview.outputs.updated == 'true'
         run: |
           if [ -f debug.keystore.base64 ]; then
-            base64 --decode debug.keystore.base64 > debug.keystore
+            tr -d '[:space:]' < debug.keystore.base64 | base64 --decode > debug.keystore
           elif [ ! -f debug.keystore ]; then
             keytool -genkeypair -v \
               -keystore debug.keystore \
@@ -65,25 +66,44 @@ jobs:
         if: always() && steps.geckoview.outputs.updated == 'true'
         run: rm -f debug.keystore
 
-      - name: Create or update Pull Request
+      - name: Commit and push GeckoView update to main
+        id: push_update
         if: steps.geckoview.outputs.updated == 'true'
-        uses: peter-evans/create-pull-request@v7
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          branch: automation/update-geckoview
-          delete-branch: true
-          commit-message: "chore(security): update GeckoView to ${{ steps.geckoview.outputs.new_version }}"
-          title: "Security Update: GeckoView ${{ steps.geckoview.outputs.new_version }} (v${{ steps.geckoview.outputs.new_version_name }})"
-          labels: |
-            security-update
-            geckoview
-          body: |
-            ## Cập nhật bảo mật Mozilla GeckoView tự động
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-            - **GeckoView:** `${{ steps.geckoview.outputs.old_version }}` → `${{ steps.geckoview.outputs.new_version }}`
-            - **Phiên bản ứng dụng:** `v${{ steps.geckoview.outputs.new_version_name }}` (`versionCode = ${{ steps.geckoview.outputs.new_version_code }}`)
-            - **Kiểm tra biên dịch:** Đã biên dịch thành công `./gradlew assembleDebug` với phiên bản GeckoView mới.
+          git add gradle/libs.versions.toml app/build.gradle.kts
 
-            ### Bước tiếp theo sau khi Merge
-            1. Bấm **Merge pull request** để đưa bản vá lên nhánh `main`.
-            2. GitHub Actions sẽ tự động build APK mới và phát hành trực tiếp lên mục **Releases** với tag tăng dần để tải về hoặc để **Obtainium** tự báo cập nhật trên điện thoại.
+          if git diff --cached --quiet; then
+            echo "No staged changes detected; skipping commit and push."
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git commit -m "chore(security): update GeckoView to ${{ steps.geckoview.outputs.new_version }} (v${{ steps.geckoview.outputs.new_version_name }})"
+          git pull --rebase origin main
+          git push origin HEAD:main
+
+          COMMIT_SHA=$(git rev-parse --short HEAD)
+          echo "pushed=true" >> "$GITHUB_OUTPUT"
+          echo "commit_sha=${COMMIT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Pushed verified GeckoView update to main (${COMMIT_SHA})."
+
+      - name: Trigger Build & Release APK workflow
+        if: steps.geckoview.outputs.updated == 'true' && steps.push_update.outputs.pushed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh workflow run build-release.yml \
+            --ref main \
+            -f universal_apk=false \
+            -f create_release=true
+
+          cat <<EOF >> "$GITHUB_STEP_SUMMARY"
+          ### Cập nhật tự động GeckoView thành công
+          - **GeckoView:** \`${{ steps.geckoview.outputs.old_version }}\` → \`${{ steps.geckoview.outputs.new_version }}\`
+          - **Phiên bản ứng dụng:** \`v${{ steps.geckoview.outputs.new_version_name }}\` (\`versionCode = ${{ steps.geckoview.outputs.new_version_code }}\`)
+          - **Commit trên nhánh \`main\`:** \`${{ steps.push_update.outputs.commit_sha }}\`
+          - **Phát hành Release APK:** Đã kích hoạt tự động workflow \`Build & Release NDB Browser APK\` (\`arm64-v8a\`, đăng GitHub Releases cho Obtainium).
+          EOF
