@@ -18,11 +18,11 @@ android {
     applicationId = "com.aistudio.geckolite.k7m9px"
     minSdk = 26
     targetSdk = 37
-    versionCode = 1
+    versionCode = 2
     if (ciVersionCode != null && ciVersionCode > (versionCode ?: 0)) {
       versionCode = ciVersionCode
     }
-    versionName = "1.0.0"
+    versionName = "1.0.1"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
